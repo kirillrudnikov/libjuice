@@ -44,7 +44,16 @@ To initiate a restart, call `juice_set_local_ice_attributes` with two fresh cred
 offer and apply the remote answer. Until that answer arrives, the offer is pending. Restoring
 both active local credentials cancels it. Serialize offer/answer exchanges outside callbacks.
 
-The pending offer uses the existing UDP socket and gathered candidates.
+The agent keeps its UDP socket and refreshes host addresses for each restart. A pending
+local offer has a separate, stable candidate set until the answer arrives. A second offer
+with different credentials is rejected until the pending one is cancelled or answered.
+Call `juice_gather_candidates` after installing the new local description for both
+offers and answers. This starts fresh STUN/TURN transactions when the host set changes.
+If the local SDP already contains `a=end-of-candidates`, gathering is a no-op.
+Otherwise, wait for `cb_gathering_done` and read the complete SDP. Exchange this
+complete description as one message. Cancelling an in-progress offer completes the
+gathering cycle and restores the active description. Only a change to both credentials
+starts a new generation.
 
 Use a fresh random username fragment (4 to 32 ICE characters) and password (22 to
 256 ICE characters). Incoming fragments may be up to 256 characters. The agent

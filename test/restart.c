@@ -6,19 +6,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-#include "agent.h"
-
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-#ifdef _WIN32
-#include <windows.h>
-static void pause_ms(void) { Sleep(10); }
-#else
-#include <unistd.h>
-static void pause_ms(void) { usleep(10000); }
-#endif
+#include "restart.h"
 
 typedef struct endpoint {
 	juice_agent_t *agent;
@@ -54,14 +42,6 @@ static bool completed(endpoint_t *a, endpoint_t *b) {
 	}
 	return false;
 }
-
-#define CHECK(expr)                                                                                \
-	do {                                                                                           \
-		if (!(expr)) {                                                                             \
-			fprintf(stderr, "ICE restart failed at line %d: %s\n", __LINE__, #expr);               \
-			goto cleanup;                                                                          \
-		}                                                                                          \
-	} while (0)
 
 static int run_previous_responses(void) {
 	int result = -1;
@@ -326,7 +306,7 @@ cleanup:
 }
 
 int test_restart(void) {
-	if (run_previous_responses() || run_credential_limits())
+	if (run_previous_responses() || run_credential_limits() || test_restart_turn())
 		return -1;
 	return run_restart(JUICE_CONCURRENCY_MODE_POLL) || run_restart(JUICE_CONCURRENCY_MODE_THREAD) ||
 	       run_restart(JUICE_CONCURRENCY_MODE_MUX);

@@ -122,6 +122,9 @@ JUICE_EXPORT juice_agent_t *juice_create(const juice_config_t *config);
 JUICE_EXPORT void juice_destroy(juice_agent_t *agent);
 
 JUICE_EXPORT int juice_gather_candidates(juice_agent_t *agent);
+// Request fresh STUN/TURN transactions on the next ICE restart after a network change
+// invisible to interface discovery (e.g. a new NAT mapping with the same local IP).
+JUICE_EXPORT int juice_request_regather(juice_agent_t *agent);
 JUICE_EXPORT int juice_get_local_description(juice_agent_t *agent, char *buffer, size_t size);
 JUICE_EXPORT int juice_set_remote_description(juice_agent_t *agent, const char *sdp);
 JUICE_EXPORT int juice_add_remote_candidate(juice_agent_t *agent, const char *sdp);

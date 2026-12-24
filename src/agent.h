@@ -72,7 +72,9 @@
 #define MAX_HOST_CANDIDATES_COUNT ((ICE_MAX_CANDIDATES_COUNT - MAX_STUN_SERVER_RECORDS_COUNT) / 2)
 #define MAX_PEER_REFLEXIVE_CANDIDATES_COUNT MAX_HOST_CANDIDATES_COUNT
 #define MAX_CANDIDATE_PAIRS_COUNT (ICE_MAX_CANDIDATES_COUNT * (1 + MAX_RELAY_ENTRIES_COUNT))
-#define MAX_STUN_ENTRIES_COUNT (MAX_CANDIDATE_PAIRS_COUNT + MAX_STUN_SERVER_RECORDS_COUNT)
+// During renegotiation the old and staged network may both own server transactions.
+#define MAX_STUN_ENTRIES_COUNT                                                                     \
+	(MAX_CANDIDATE_PAIRS_COUNT + 2 * (MAX_STUN_SERVER_RECORDS_COUNT + MAX_RELAY_ENTRIES_COUNT))
 
 #define AGENT_TURN_MAP_SIZE ICE_MAX_CANDIDATES_COUNT
 
@@ -118,6 +120,7 @@ typedef struct agent_stun_entry {
 	timediff_t retransmission_timeout;
 	int retransmissions;
 	bool transaction_id_expired;
+	bool staged; // server transaction belongs to the pending local offer
 	tcp_state_t tcp_state;
 
 	// TURN
@@ -181,6 +184,12 @@ struct juice_agent {
 	int early_checks_count;
 	uint64_t pending_tiebreaker;
 	agent_mode_t pending_mode;
+	bool preparing_restart;
+	bool pending_network_change;
+	bool network_changed;  // active generation replaced the local network
+	bool force_regather;   // network change reported by application before restart
+	bool regather_pending; // staged servers waiting for juice_gather_candidates
+	bool resolving_servers;
 	agent_previous_route_t previous;
 	bool awaiting_nomination; // do not send on a provisional replacement pair
 	mutex_t route_mutex;      // protects senders while recycling checklist entries
@@ -212,6 +221,7 @@ juice_agent_t *agent_create(const juice_config_t *config);
 void agent_destroy(juice_agent_t *agent);
 
 int agent_gather_candidates(juice_agent_t *agent);
+int agent_request_regather(juice_agent_t *agent);
 int agent_resolve_servers(juice_agent_t *agent);
 int agent_get_local_description(juice_agent_t *agent, char *buffer, size_t size);
 int agent_set_remote_description(juice_agent_t *agent, const char *sdp);
@@ -270,9 +280,10 @@ int agent_process_turn_data(juice_agent_t *agent, const stun_message_t *msg,
 int agent_process_channel_data(juice_agent_t *agent, agent_stun_entry_t *entry, char *buf,
                                size_t len);
 
-int agent_add_local_relayed_candidate(juice_agent_t *agent, const addr_record_t *record);
-int agent_add_local_reflexive_candidate(juice_agent_t *agent, ice_candidate_type_t type,
-                                        const addr_record_t *record);
+int agent_add_local_relayed_candidate(juice_agent_t *agent, ice_description_t *description,
+                                      const addr_record_t *record);
+int agent_add_local_reflexive_candidate(juice_agent_t *agent, ice_description_t *description,
+                                        ice_candidate_type_t type, const addr_record_t *record);
 int agent_add_remote_reflexive_candidate(juice_agent_t *agent, ice_candidate_type_t type,
                                          uint32_t priority, const addr_record_t *record);
 int agent_add_local_tcp_active_candidate(juice_agent_t *agent, addr_record_t *record);

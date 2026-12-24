@@ -261,10 +261,31 @@ static void add_host_candidates(ice_description_t *description, addr_record_t *r
 	}
 }
 
+static bool entry_is_server(const agent_stun_entry_t *entry) {
+	return entry->type == AGENT_STUN_ENTRY_TYPE_SERVER ||
+	       entry->type == AGENT_STUN_ENTRY_TYPE_RELAY;
+}
+
 int agent_gather_candidates(juice_agent_t *agent) {
 	JLOG_VERBOSE("Gathering candidates");
 	if (agent->conn_impl) {
-		JLOG_WARN("Candidates gathering already started");
+		// The application has installed the new local SDP. Now callbacks can safely
+		// report additional candidates without appending them to the previous SDP.
+		conn_lock(agent);
+		bool start = agent->regather_pending;
+		if (start) {
+			agent->regather_pending = false;
+			int n = 0;
+			for (int i = 0; i < agent->entries_count; ++i) {
+				agent_stun_entry_t *entry = &agent->entries[i];
+				if (entry_is_server(entry) && entry->staged == agent->pending_network_change)
+					agent_arm_transmission(agent, entry, STUN_PACING_TIME * n++);
+			}
+			agent_update_gathering_done(agent);
+		}
+		conn_unlock(agent);
+		if (start)
+			conn_interrupt(agent);
 		return 0;
 	}
 
@@ -348,6 +369,7 @@ int agent_gather_candidates(juice_agent_t *agent) {
 			agent->config.cb_candidate(agent, buffer, agent->config.user_ptr);
 	}
 
+	agent->resolving_servers = true;
 	agent_change_state(agent, JUICE_STATE_CONNECTING);
 	conn_unlock(agent);
 	conn_interrupt(agent);
@@ -358,7 +380,10 @@ int agent_gather_candidates(juice_agent_t *agent) {
 		int ret = thread_init(&agent->resolver_thread, resolver_thread_entry, agent);
 		if (ret) {
 			JLOG_FATAL("Thread creation failed, error=%d", ret);
+			conn_lock(agent);
+			agent->resolving_servers = false;
 			agent_update_gathering_done(agent);
+			conn_unlock(agent);
 			return -1;
 		}
 		agent->resolver_thread_started = true;
@@ -509,6 +534,7 @@ int agent_resolve_servers(juice_agent_t *agent) {
 		}
 	}
 
+	agent->resolving_servers = false;
 	agent_update_gathering_done(agent);
 	conn_unlock(agent);
 	conn_interrupt(agent);
@@ -551,18 +577,135 @@ static bool credentials_are_valid(const char *ufrag, const char *pwd, size_t max
 
 static bool can_restart(const juice_agent_t *agent) {
 	// A state callback may run in the middle of iterating the old checklist.
-	return !agent->notifying_callback && agent->ice_tcp_mode == JUICE_ICE_TCP_MODE_NONE &&
+	return !agent->preparing_restart && !agent->notifying_callback &&
+	       agent->ice_tcp_mode == JUICE_ICE_TCP_MODE_NONE &&
 	       (agent->gathering_done || agent->pending_local) &&
 	       (agent->state == JUICE_STATE_COMPLETED || agent->state == JUICE_STATE_FAILED ||
 	        agent->state == JUICE_STATE_CONNECTED || agent->state == JUICE_STATE_CONNECTING);
 }
 
+int agent_request_regather(juice_agent_t *agent) {
+	conn_lock(agent);
+	int ret = JUICE_ERR_FAILED;
+	if (can_restart(agent) && !agent->pending_local && *agent->remote.ice_ufrag &&
+	    (agent->config.stun_server_host || agent->config.turn_servers_count)) {
+		agent->force_regather = true;
+		ret = JUICE_ERR_SUCCESS;
+	}
+	conn_unlock(agent);
+	return ret;
+}
+
+static bool same_host_candidates(const ice_description_t *current, ice_description_t *next) {
+	int count = 0;
+	for (int i = 0; i < current->candidates_count; ++i) {
+		const ice_candidate_t *candidate = &current->candidates[i];
+		if (candidate->type != ICE_CANDIDATE_TYPE_HOST)
+			continue;
+		if (!ice_find_candidate_from_addr(next, &candidate->resolved, ICE_CANDIDATE_TYPE_HOST))
+			return false;
+		++count;
+	}
+	return count == next->candidates_count;
+}
+
+// Never move active entries on rollback: selected_entry and relay_entry point into this array.
+static void discard_staged_servers(juice_agent_t *agent) {
+	for (int i = 0; i < agent->entries_count; ++i) {
+		agent_stun_entry_t *entry = &agent->entries[i];
+		if (entry->staged) {
+			destroy_turn_state(entry);
+			memset(entry, 0, sizeof(*entry));
+		}
+	}
+	while (agent->entries_count &&
+	       agent->entries[agent->entries_count - 1].type == AGENT_STUN_ENTRY_TYPE_EMPTY)
+		--agent->entries_count;
+	agent->pending_network_change = false;
+	agent->regather_pending = false;
+	agent->gathering_done = agent->local.finished;
+}
+
+// Reuse resolved server endpoints only. No nonce, channel, permission, transaction ID
+// or relayed address is valid for a different client transport address.
+static int stage_server_entries(juice_agent_t *agent) {
+	int original_count = agent->entries_count;
+	int n = 0;
+	for (int i = 0; i < original_count; ++i) {
+		const agent_stun_entry_t *old = &agent->entries[i];
+		if (old->staged || !entry_is_server(old))
+			continue;
+
+		int slot = 0;
+		while (slot < agent->entries_count &&
+		       agent->entries[slot].type != AGENT_STUN_ENTRY_TYPE_EMPTY)
+			++slot;
+		if (slot == MAX_STUN_ENTRIES_COUNT)
+			goto failed;
+		if (slot == agent->entries_count)
+			++agent->entries_count;
+		agent_stun_entry_t *entry = &agent->entries[slot];
+		memset(entry, 0, sizeof(*entry));
+		entry->type = old->type;
+		entry->state = AGENT_STUN_ENTRY_STATE_IDLE;
+		entry->record = old->record;
+		entry->staged = true;
+		juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
+		if (old->turn) {
+			entry->turn = create_turn_state(old->turn->credentials.username, old->turn->password);
+			if (!entry->turn)
+				goto failed;
+		}
+		++n;
+	}
+	if (!n)
+		goto failed;
+	agent->pending_network_change = true;
+	agent->regather_pending = true;
+	agent->gathering_done = false;
+	return 0;
+
+failed:
+	discard_staged_servers(agent);
+	return -1;
+}
+
+// Stage a whole generation before touching the active checklist. Its pairs still point
+// into agent->local. Do not hold the shared poll/mux lock during interface discovery.
 static int prepare_restart(juice_agent_t *agent, const char *ufrag, const char *pwd) {
 	ice_description_t *next = calloc(1, sizeof(*next));
 	if (!next)
 		return JUICE_ERR_FAILED;
 
-	*next = agent->local;
+	agent->preparing_restart = true;
+	conn_unlock(agent);
+	addr_record_t records[MAX_HOST_CANDIDATES_COUNT];
+	int count = conn_get_addrs(agent, records, MAX_HOST_CANDIDATES_COUNT);
+	if (count > MAX_HOST_CANDIDATES_COUNT)
+		count = MAX_HOST_CANDIDATES_COUNT;
+	if (count > 0) {
+		add_host_candidates(next, records, count);
+		ice_sort_candidates(next);
+	}
+	conn_lock(agent);
+	agent->preparing_restart = false;
+
+	if (!can_restart(agent) || !next->candidates_count)
+		goto failed;
+
+	next->finished = true;
+	if (agent->config.turn_servers_count || agent->config.stun_server_host) {
+		if (!agent->force_regather && same_host_candidates(&agent->local, next)) {
+			*next = agent->local;
+		} else {
+			if (stage_server_entries(agent))
+				goto failed;
+			next->finished = false;
+		}
+	} else if (!same_host_candidates(&agent->local, next)) {
+		// A direct socket can also move without configured STUN/TURN servers.
+		agent->pending_network_change = true;
+	}
 	if (ufrag) {
 		strcpy(next->ice_ufrag, ufrag);
 		strcpy(next->ice_pwd, pwd);
@@ -574,10 +717,15 @@ static int prepare_restart(juice_agent_t *agent, const char *ufrag, const char *
 		} while (!strcmp(agent->local.ice_ufrag, next->ice_ufrag) ||
 		         !strcmp(agent->local.ice_pwd, next->ice_pwd));
 	}
+	agent->force_regather = false;
 	agent->pending_local = next;
 	agent->pending_mode = agent->mode;
 	juice_random(&agent->pending_tiebreaker, sizeof(agent->pending_tiebreaker));
 	return JUICE_ERR_SUCCESS;
+
+failed:
+	free(next);
+	return JUICE_ERR_FAILED;
 }
 
 static timediff_t consent_period(void) {
@@ -622,6 +770,8 @@ static void commit_restart(juice_agent_t *agent) {
 		agent->awaiting_nomination = true;
 		save_previous_consent(agent, selected);
 	}
+	if (agent->pending_network_change)
+		memset(previous, 0, sizeof(*previous));
 	atomic_store(&agent->selected_entry, NULL);
 	mutex_unlock(&agent->route_mutex);
 
@@ -637,6 +787,11 @@ static void commit_restart(juice_agent_t *agent) {
 		if (entry->type == AGENT_STUN_ENTRY_TYPE_EMPTY ||
 		    entry->type == AGENT_STUN_ENTRY_TYPE_CHECK)
 			continue;
+		if (entry->staged != agent->pending_network_change) {
+			destroy_turn_state(entry);
+			continue;
+		}
+		entry->staged = false;
 		if (previous->relay == entry)
 			previous->relay = &agent->entries[kept];
 		agent->entries[kept++] = *entry;
@@ -644,6 +799,8 @@ static void commit_restart(juice_agent_t *agent) {
 	memset(agent->entries + kept, 0, (agent->entries_count - kept) * sizeof(agent->entries[0]));
 	agent->entries_count = kept;
 
+	agent->network_changed = agent->pending_network_change;
+	agent->pending_network_change = false;
 	agent->local = *agent->pending_local;
 	free(agent->pending_local);
 	agent->pending_local = NULL;
@@ -816,9 +973,15 @@ int agent_set_local_ice_attributes(juice_agent_t *agent, const char *ufrag, cons
 		ret = JUICE_ERR_FAILED;
 	} else if (!strcmp(ufrag, agent->local.ice_ufrag) && !strcmp(pwd, agent->local.ice_pwd)) {
 		// Restoring the active credentials cancels an uncommitted local offer.
+		bool cancelled =
+		    agent->pending_network_change && !agent->gathering_done && !agent->regather_pending;
+		if (agent->pending_network_change)
+			discard_staged_servers(agent);
 		free(agent->pending_local);
 		agent->pending_local = NULL;
 		clear_early_checks(agent);
+		if (cancelled && agent->config.cb_gathering_done)
+			agent->config.cb_gathering_done(agent, agent->config.user_ptr);
 	} else if (!strcmp(ufrag, agent->local.ice_ufrag) || !strcmp(pwd, agent->local.ice_pwd)) {
 		ret = JUICE_ERR_INVALID;
 	} else if (agent->pending_local) {
@@ -1247,6 +1410,10 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 
 	for (int i = 0; i < agent->entries_count; ++i) {
 		agent_stun_entry_t *entry = agent->entries + i;
+
+		// Rollback may leave a hole before checks added to the active generation.
+		if (entry->type == AGENT_STUN_ENTRY_TYPE_EMPTY)
+			continue;
 
 		if (entry->state == AGENT_STUN_ENTRY_STATE_PENDING) { // STUN transmission or retransmission
 			if (entry->next_transmission > now)
@@ -1746,6 +1913,7 @@ static int handle_early_check(juice_agent_t *agent, void *buf, size_t size,
 		for (int i = 0; i < agent->entries_count; ++i) {
 			agent_stun_entry_t *entry = &agent->entries[i];
 			if (entry->type == AGENT_STUN_ENTRY_TYPE_RELAY &&
+			    entry->staged == agent->pending_network_change &&
 			    addr_record_is_equal(&entry->relayed, relayed, true)) {
 				relay = entry;
 				break;
@@ -1992,7 +2160,9 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
 			agent_arm_keepalive(agent, entry);
 		}
 
-		if (msg->mapped.len && !relayed) {
+		if (msg->mapped.len && !relayed &&
+		    (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK ||
+		     entry->staged == agent->pending_network_change)) {
 			JLOG_VERBOSE("Response has mapped address");
 
 			if (JLOG_INFO_ENABLED && entry->type != AGENT_STUN_ENTRY_TYPE_CHECK) {
@@ -2004,7 +2174,8 @@ int agent_process_stun_binding(juice_agent_t *agent, const stun_message_t *msg,
 			ice_candidate_type_t type = (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK)
 			                                ? ICE_CANDIDATE_TYPE_PEER_REFLEXIVE
 			                                : ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE;
-			if (agent_add_local_reflexive_candidate(agent, type, &msg->mapped)) {
+			ice_description_t *local = entry->staged ? agent->pending_local : &agent->local;
+			if (agent_add_local_reflexive_candidate(agent, local, type, &msg->mapped)) {
 				JLOG_WARN("Failed to add local peer reflexive candidate from STUN mapped address");
 			}
 		}
@@ -2279,10 +2450,14 @@ int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
 		}
 
 		JLOG_DEBUG("TURN allocate successful");
+		if (entry->staged != agent->pending_network_change)
+			return 0;
+		ice_description_t *local = entry->staged ? agent->pending_local : &agent->local;
 
 		if (!msg->relayed.len) {
 			JLOG_ERROR("Expected relayed address in TURN Allocate response");
 			entry->state = AGENT_STUN_ENTRY_STATE_FAILED;
+			agent_update_gathering_done(agent);
 			return -1;
 		}
 
@@ -2306,15 +2481,16 @@ int agent_process_turn_allocate(juice_agent_t *agent, const stun_message_t *msg,
 				JLOG_INFO("Got STUN mapped address %s from TURN server", mapped_str);
 			}
 
-			if (agent_add_local_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE,
-			                                        &msg->mapped)) {
+			if (agent_add_local_reflexive_candidate(
+			        agent, local, ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE, &msg->mapped)) {
 				JLOG_WARN("Failed to add local peer reflexive candidate from TURN mapped address");
 			}
 		}
 
 		entry->relayed = msg->relayed;
-		if (agent_add_local_relayed_candidate(agent, &msg->relayed)) {
+		if (agent_add_local_relayed_candidate(agent, local, &msg->relayed)) {
 			JLOG_WARN("Failed to add local relayed candidate from TURN relayed address");
+			agent_update_gathering_done(agent);
 			return -1;
 		}
 
@@ -2741,18 +2917,30 @@ int agent_process_channel_data(juice_agent_t *agent, agent_stun_entry_t *entry, 
 	return agent_input(agent, buf, length, &src, &entry->relayed);
 }
 
-int agent_add_local_relayed_candidate(juice_agent_t *agent, const addr_record_t *record) {
-	if (ice_find_candidate_from_addr(&agent->local, record, ICE_CANDIDATE_TYPE_RELAYED)) {
+// Candidate callbacks can run while the STUN handler still references a staged entry.
+// Do not let a reentrant offer or rollback invalidate that entry.
+static void notify_candidate(juice_agent_t *agent, const char *sdp) {
+	if (agent->config.cb_candidate) {
+		bool notifying = agent->notifying_callback;
+		agent->notifying_callback = true;
+		agent->config.cb_candidate(agent, sdp, agent->config.user_ptr);
+		agent->notifying_callback = notifying;
+	}
+}
+
+int agent_add_local_relayed_candidate(juice_agent_t *agent, ice_description_t *description,
+                                      const addr_record_t *record) {
+	if (ice_find_candidate_from_addr(description, record, ICE_CANDIDATE_TYPE_RELAYED)) {
 		JLOG_VERBOSE("The relayed local candidate already exists");
 		return 0;
 	}
 	ice_candidate_t candidate;
-	if (ice_create_local_candidate(ICE_CANDIDATE_TYPE_RELAYED, 1, agent->local.candidates_count,
+	if (ice_create_local_candidate(ICE_CANDIDATE_TYPE_RELAYED, 1, description->candidates_count,
 	                               record, &candidate, ICE_CANDIDATE_TRANSPORT_UDP)) {
 		JLOG_ERROR("Failed to create relayed candidate");
 		return -1;
 	}
-	if (ice_add_candidate(&candidate, &agent->local)) {
+	if (ice_add_candidate(&candidate, description)) {
 		JLOG_ERROR("Failed to add candidate to local description");
 		return -1;
 	}
@@ -2764,46 +2952,47 @@ int agent_add_local_relayed_candidate(juice_agent_t *agent, const addr_record_t 
 	}
 	JLOG_DEBUG("Gathered relayed candidate: %s", buffer);
 
-	// Relayed candidates must be differenciated, so match them with already known remote candidates
-	ice_candidate_t *local = agent->local.candidates + agent->local.candidates_count - 1;
-	for (int i = 0; i < agent->remote.candidates_count; ++i) {
-		ice_candidate_t *remote = agent->remote.candidates + i;
-		if (local->resolved.addr.ss_family == remote->resolved.addr.ss_family)
-			agent_add_candidate_pair(agent, local, remote);
+	// Only active local candidates can form pairs with the current remote description.
+	if (description == &agent->local) {
+		ice_candidate_t *local = description->candidates + description->candidates_count - 1;
+		for (int i = 0; i < agent->remote.candidates_count; ++i) {
+			ice_candidate_t *remote = agent->remote.candidates + i;
+			if (local->resolved.addr.ss_family == remote->resolved.addr.ss_family)
+				agent_add_candidate_pair(agent, local, remote);
+		}
 	}
 
-	if (agent->config.cb_candidate)
-		agent->config.cb_candidate(agent, buffer, agent->config.user_ptr);
+	notify_candidate(agent, buffer);
 
 	return 0;
 }
 
-int agent_add_local_reflexive_candidate(juice_agent_t *agent, ice_candidate_type_t type,
-                                        const addr_record_t *record) {
+int agent_add_local_reflexive_candidate(juice_agent_t *agent, ice_description_t *description,
+                                        ice_candidate_type_t type, const addr_record_t *record) {
 	if (type != ICE_CANDIDATE_TYPE_SERVER_REFLEXIVE && type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE) {
 		JLOG_ERROR("Invalid type for local reflexive candidate");
 		return -1;
 	}
 	int family = record->addr.ss_family;
-	if (ice_find_candidate_from_addr(&agent->local, record,
+	if (ice_find_candidate_from_addr(description, record,
 	                                 family == AF_INET6 ? ICE_CANDIDATE_TYPE_UNKNOWN : type)) {
 		JLOG_VERBOSE("A local candidate exists for the mapped address");
 		return 0;
 	}
 	ice_candidate_t candidate;
-	if (ice_create_local_candidate(type, 1, agent->local.candidates_count, record, &candidate,
+	if (ice_create_local_candidate(type, 1, description->candidates_count, record, &candidate,
 	                               ICE_CANDIDATE_TRANSPORT_UDP)) {
 		JLOG_ERROR("Failed to create reflexive candidate");
 		return -1;
 	}
 	if (candidate.type == ICE_CANDIDATE_TYPE_PEER_REFLEXIVE &&
-	    ice_candidates_count(&agent->local, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE) >=
+	    ice_candidates_count(description, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE) >=
 	        MAX_PEER_REFLEXIVE_CANDIDATES_COUNT) {
 		JLOG_INFO(
 		    "Local description has the maximum number of peer reflexive candidates, ignoring");
 		return 0;
 	}
-	if (ice_add_candidate(&candidate, &agent->local)) {
+	if (ice_add_candidate(&candidate, description)) {
 		JLOG_ERROR("Failed to add candidate to local description");
 		return -1;
 	}
@@ -2815,8 +3004,8 @@ int agent_add_local_reflexive_candidate(juice_agent_t *agent, ice_candidate_type
 	}
 	JLOG_DEBUG("Gathered reflexive candidate: %s", buffer);
 
-	if (type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE && agent->config.cb_candidate)
-		agent->config.cb_candidate(agent, buffer, agent->config.user_ptr);
+	if (type != ICE_CANDIDATE_TYPE_PEER_REFLEXIVE)
+		notify_candidate(agent, buffer);
 
 	return 0;
 }
@@ -2925,7 +3114,7 @@ int agent_add_candidate_pair(juice_agent_t *agent, ice_candidate_t *local, // lo
 	if (local && local->type == ICE_CANDIDATE_TYPE_RELAYED) {
 		for (int i = 0; i < agent->entries_count; ++i) {
 			agent_stun_entry_t *other_entry = agent->entries + i;
-			if (other_entry->type == AGENT_STUN_ENTRY_TYPE_RELAY &&
+			if (!other_entry->staged && other_entry->type == AGENT_STUN_ENTRY_TYPE_RELAY &&
 			    addr_record_is_equal(&other_entry->relayed, &local->resolved, true)) {
 				relay_entry = other_entry;
 				break;
@@ -3075,25 +3264,26 @@ void agent_update_pac_timer(juice_agent_t *agent) {
 }
 
 void agent_update_gathering_done(juice_agent_t *agent) {
+	if (agent->regather_pending || agent->resolving_servers || agent->gathering_done)
+		return;
 	JLOG_VERBOSE("Updating gathering status");
 	for (int i = 0; i < agent->entries_count; ++i) {
 		agent_stun_entry_t *entry = agent->entries + i;
-		if (entry->type != AGENT_STUN_ENTRY_TYPE_CHECK &&
+		if (entry_is_server(entry) && entry->staged == agent->pending_network_change &&
 		    entry->state == AGENT_STUN_ENTRY_STATE_PENDING) {
 			JLOG_VERBOSE("STUN server or relay entry %d is still pending", i);
 			return;
 		}
 	}
-	if (!agent->gathering_done) {
-		JLOG_INFO("Candidate gathering done");
-		agent->local.finished = true;
-		agent->gathering_done = true;
 
-		agent_update_pac_timer(agent);
+	JLOG_INFO("Candidate gathering done");
+	ice_description_t *local = agent->pending_network_change ? agent->pending_local : &agent->local;
+	local->finished = true;
+	agent->gathering_done = true;
 
-		if (agent->config.cb_gathering_done)
-			agent->config.cb_gathering_done(agent, agent->config.user_ptr);
-	}
+	agent_update_pac_timer(agent);
+	if (agent->config.cb_gathering_done)
+		agent->config.cb_gathering_done(agent, agent->config.user_ptr);
 }
 
 void agent_update_candidate_pairs(juice_agent_t *agent) {
@@ -3139,6 +3329,9 @@ agent_stun_entry_t *agent_find_entry_from_transaction_id(juice_agent_t *agent,
                                                          const uint8_t *transaction_id) {
 	for (int i = 0; i < agent->entries_count; ++i) {
 		agent_stun_entry_t *entry = agent->entries + i;
+		if (entry->type == AGENT_STUN_ENTRY_TYPE_EMPTY ||
+		    (entry->staged && entry->state == AGENT_STUN_ENTRY_STATE_IDLE))
+			continue;
 		if (memcmp(transaction_id, entry->transaction_id, STUN_TRANSACTION_ID_SIZE) == 0) {
 			JLOG_VERBOSE("STUN entry %d matching incoming transaction ID", i);
 			return entry;
@@ -3211,7 +3404,8 @@ agent_stun_entry_t *agent_find_entry_from_record(juice_agent_t *agent, const add
 		// Try to match entries directly
 		for (int i = 0; i < agent->entries_count; ++i) {
 			agent_stun_entry_t *entry = agent->entries + i;
-			if (!entry_is_relayed(entry) && addr_record_is_equal(&entry->record, record, true)) {
+			if (!entry->staged && !entry_is_relayed(entry) &&
+			    addr_record_is_equal(&entry->record, record, true)) {
 				JLOG_DEBUG("STUN entry %d matching incoming address", i);
 				return entry;
 			}

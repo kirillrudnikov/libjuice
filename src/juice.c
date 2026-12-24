@@ -40,6 +40,12 @@ JUICE_EXPORT int juice_gather_candidates(juice_agent_t *agent) {
 	return JUICE_ERR_SUCCESS;
 }
 
+JUICE_EXPORT int juice_request_regather(juice_agent_t *agent) {
+	if (!agent)
+		return JUICE_ERR_INVALID;
+	return agent_request_regather(agent);
+}
+
 JUICE_EXPORT int juice_get_local_description(juice_agent_t *agent, char *buffer, size_t size) {
 	if (!agent || (!buffer && size))
 		return JUICE_ERR_INVALID;
