@@ -127,6 +127,37 @@ typedef struct agent_stun_entry {
 
 } agent_stun_entry_t;
 
+// Keep checking consent while sending on the previous path during an ICE restart.
+// See https://www.rfc-editor.org/rfc/rfc7675.html#section-5.1
+// At most eight probes can be outstanding during one 30 s consent lifetime.
+#define MAX_CONSENT_PROBES (CONSENT_TIMEOUT / MIN_CONSENT_CHECK_PERIOD + 1)
+typedef struct agent_consent_probe {
+	uint8_t id[STUN_TRANSACTION_ID_SIZE];
+	timestamp_t expires;
+} agent_consent_probe_t;
+
+typedef struct agent_previous_consent {
+	char request_user[STUN_MAX_USERNAME_LEN];
+	char response_user[STUN_MAX_USERNAME_LEN];
+	char local_pwd[ICE_MAX_CREDENTIAL_LEN + 1];
+	char remote_pwd[ICE_MAX_CREDENTIAL_LEN + 1];
+	agent_mode_t mode;
+	uint64_t tiebreaker;
+	timestamp_t next;
+	agent_consent_probe_t probes[MAX_CONSENT_PROBES];
+	int index;
+} agent_previous_consent_t;
+
+typedef struct agent_previous_route {
+	agent_previous_consent_t consent;
+	ice_candidate_t local;
+	ice_candidate_t remote;
+	addr_record_t record;
+	agent_stun_entry_t *relay;
+	timestamp_t expiry;
+	timestamp_t receive_until; // bounded overlap when the peer switches later
+} agent_previous_route_t;
+
 struct juice_agent {
 	juice_config_t config;
 	juice_state_t state;
@@ -135,6 +166,12 @@ struct juice_agent {
 
 	ice_description_t local;
 	ice_description_t remote;
+	ice_description_t *pending_local;
+	uint64_t pending_tiebreaker;
+	agent_mode_t pending_mode;
+	agent_previous_route_t previous;
+	bool awaiting_nomination; // do not send on a provisional replacement pair
+	mutex_t route_mutex;      // protects senders while recycling checklist entries
 
 	ice_candidate_pair_t candidate_pairs[MAX_CANDIDATE_PAIRS_COUNT];
 	ice_candidate_pair_t *ordered_pairs[MAX_CANDIDATE_PAIRS_COUNT];
@@ -147,8 +184,9 @@ struct juice_agent {
 
 	uint64_t ice_tiebreaker;
 	timestamp_t pac_timestamp; // Patiently Awaiting Connectivity timer
-	timestamp_t nomination_timestamp;
+	timestamp_t nomination_started;
 	bool gathering_done;
+	bool notifying_callback;
 
 	conn_registry_t *registry;
 	int conn_index;

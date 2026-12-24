@@ -36,6 +36,40 @@ The limitations compared to a fully-featured ICE agent are:
 
 It also implements a lightweight STUN/TURN server ([RFC8489](https://www.rfc-editor.org/rfc/rfc8489.html) and [RFC8656](https://www.rfc-editor.org/rfc/rfc8656.html)). The server can be disabled at compile-time with the `NO_SERVER` flag.
 
+### Restarting ICE on an existing UDP agent
+
+After local gathering has finished, pass a remote offer with a new ICE username fragment and
+password to `juice_set_remote_description`. Read the answer with `juice_get_local_description`.
+To initiate a restart, call `juice_set_local_ice_attributes` with two fresh credentials, read the
+offer and apply the remote answer. Until that answer arrives, the offer is pending. Restoring
+both active local credentials cancels it. Serialize offer/answer exchanges outside callbacks.
+
+The pending offer uses the existing UDP socket and gathered candidates.
+
+Use a fresh random username fragment (4 to 32 ICE characters) and password (22 to
+256 ICE characters). Incoming fragments may be up to 256 characters.
+
+On an unchanged network, a previous nominated path can carry traffic while its
+consent is valid. With consent freshness enabled, the agent continues checking that
+path using the old credentials. An authenticated 403 or consent expiry stops the
+fallback. A change of local network invalidates the old route. If a previously
+nominated path becomes unavailable, sending resumes only after a new nomination.
+The previous path can still receive in-flight datagrams for up to two seconds
+after switching, bounded by the previous consent deadline. Failure clears it.
+
+For a change of interfaces use a wildcard UDP bind. A socket bound to a specific IP
+cannot move. When the local network changes, server addresses resolved during initial
+gathering are reused. The new checklist gets fresh mapped addresses and TURN allocations.
+The old network's relay and permissions are never used by the new checklist. Existing
+allocations on an unreachable network expire at the server. Check the resulting candidate
+types before relying on a relay. Gathering completion alone does not guarantee success.
+
+If the application detects a new NAT mapping with unchanged local IPs, call
+`juice_request_regather` before initiating or accepting the next restart. Use this
+only when the mapping has actually changed. A TURN server can reject a second allocation
+on the same transport tuple with error 437. In that case, or when server DNS must be
+resolved again, create a new agent. TURN in MUX mode and ICE-TCP restart are unsupported.
+
 ## Dependencies
 
 None!

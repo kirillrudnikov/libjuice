@@ -96,6 +96,13 @@ juice_agent_t *agent_create(const juice_config_t *config) {
 	}
 
 	bool alloc_failed = false;
+	if (mutex_init(&agent->route_mutex, MUTEX_PLAIN)) {
+		free(agent);
+#ifdef _WIN32
+		WSACleanup();
+#endif
+		return NULL;
+	}
 	agent->ice_tcp_mode = JUICE_ICE_TCP_MODE_NONE;
 	agent->config.concurrency_mode = config->concurrency_mode;
 	agent->config.stun_server_host = alloc_string_copy(config->stun_server_host, &alloc_failed);
@@ -200,8 +207,10 @@ void agent_destroy(juice_agent_t *agent) {
 		free((void *)turn_server->username);
 		free((void *)turn_server->password);
 	}
+	free(agent->pending_local);
 	free(agent->config.turn_servers);
 	free((void *)agent->config.bind_address);
+	mutex_destroy(&agent->route_mutex);
 	free(agent);
 
 #ifdef _WIN32
@@ -507,7 +516,9 @@ int agent_resolve_servers(juice_agent_t *agent) {
 
 int agent_get_local_description(juice_agent_t *agent, char *buffer, size_t size) {
 	conn_lock(agent);
-	int len = ice_generate_sdp(&agent->local, buffer, size);
+	// A pending offer must not change the credentials used by consent checks.
+	const ice_description_t *local = agent->pending_local ? agent->pending_local : &agent->local;
+	int len = ice_generate_sdp(local, buffer, size);
 	if (len < 0) {
 		JLOG_ERROR("Failed to generate local SDP description");
 		conn_unlock(agent);
@@ -537,6 +548,108 @@ static bool credentials_are_valid(const char *ufrag, const char *pwd, size_t max
 	       ice_is_valid_string(pwd);
 }
 
+static bool can_restart(const juice_agent_t *agent) {
+	// A state callback may run in the middle of iterating the old checklist.
+	return !agent->notifying_callback && agent->ice_tcp_mode == JUICE_ICE_TCP_MODE_NONE &&
+	       (agent->gathering_done || agent->pending_local) &&
+	       (agent->state == JUICE_STATE_COMPLETED || agent->state == JUICE_STATE_FAILED ||
+	        agent->state == JUICE_STATE_CONNECTED || agent->state == JUICE_STATE_CONNECTING);
+}
+
+static int prepare_restart(juice_agent_t *agent, const char *ufrag, const char *pwd) {
+	ice_description_t *next = calloc(1, sizeof(*next));
+	if (!next)
+		return JUICE_ERR_FAILED;
+
+	*next = agent->local;
+	if (ufrag) {
+		strcpy(next->ice_ufrag, ufrag);
+		strcpy(next->ice_pwd, pwd);
+	} else {
+		// An ICE restart requires a new username fragment and a new password.
+		// See https://www.rfc-editor.org/rfc/rfc8445.html#section-9
+		do {
+			ice_generate_credentials(next);
+		} while (!strcmp(agent->local.ice_ufrag, next->ice_ufrag) ||
+		         !strcmp(agent->local.ice_pwd, next->ice_pwd));
+	}
+	agent->pending_local = next;
+	agent->pending_mode = agent->mode;
+	juice_random(&agent->pending_tiebreaker, sizeof(agent->pending_tiebreaker));
+	return JUICE_ERR_SUCCESS;
+}
+
+static timediff_t consent_period(void) {
+#if defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS
+	return STUN_KEEPALIVE_PERIOD;
+#else
+	return MIN_CONSENT_CHECK_PERIOD +
+	       juice_rand32() % (MAX_CONSENT_CHECK_PERIOD - MIN_CONSENT_CHECK_PERIOD + 1);
+#endif
+}
+
+static void save_previous_consent(juice_agent_t *agent, const agent_stun_entry_t *selected) {
+	agent_previous_consent_t *consent = &agent->previous.consent;
+	memset(consent, 0, sizeof(*consent));
+	snprintf(consent->request_user, sizeof(consent->request_user), "%s:%s", agent->remote.ice_ufrag,
+	         agent->local.ice_ufrag);
+	snprintf(consent->response_user, sizeof(consent->response_user), "%s:%s",
+	         agent->local.ice_ufrag, agent->remote.ice_ufrag);
+	strcpy(consent->local_pwd, agent->local.ice_pwd);
+	strcpy(consent->remote_pwd, agent->remote.ice_pwd);
+	consent->mode = agent->mode;
+	consent->tiebreaker = agent->ice_tiebreaker;
+	// Keep the existing schedule. Repeated restarts must not postpone consent.
+	consent->next = selected->next_transmission;
+	if (!consent->next)
+		consent->next = current_timestamp() + consent_period();
+}
+
+// Called under conn_lock. Preserve the UDP socket and independent server transactions.
+static void commit_restart(juice_agent_t *agent) {
+	agent_previous_route_t *previous = &agent->previous;
+	mutex_lock(&agent->route_mutex);
+	agent_stun_entry_t *selected = atomic_load(&agent->selected_entry);
+	if (selected && selected->pair->nominated) {
+		ice_candidate_pair_t *pair = selected->pair;
+		previous->local = pair->local ? *pair->local : agent->local.candidates[0];
+		previous->remote = *pair->remote;
+		previous->record = selected->record;
+		previous->relay = selected->relay_entry;
+		previous->expiry = pair->consent_expiry;
+		previous->receive_until = 0;
+		agent->awaiting_nomination = true;
+		save_previous_consent(agent, selected);
+	}
+	atomic_store(&agent->selected_entry, NULL);
+	mutex_unlock(&agent->route_mutex);
+
+	agent->selected_pair = NULL;
+	agent->candidate_pairs_count = 0;
+	agent->pac_timestamp = 0;
+	agent->nomination_started = 0;
+	memset(&agent->remote, 0, sizeof(agent->remote));
+
+	int kept = 0;
+	for (int i = 0; i < agent->entries_count; ++i) {
+		agent_stun_entry_t *entry = &agent->entries[i];
+		if (entry->type == AGENT_STUN_ENTRY_TYPE_EMPTY ||
+		    entry->type == AGENT_STUN_ENTRY_TYPE_CHECK)
+			continue;
+		if (previous->relay == entry)
+			previous->relay = &agent->entries[kept];
+		agent->entries[kept++] = *entry;
+	}
+	memset(agent->entries + kept, 0, (agent->entries_count - kept) * sizeof(agent->entries[0]));
+	agent->entries_count = kept;
+
+	agent->local = *agent->pending_local;
+	free(agent->pending_local);
+	agent->pending_local = NULL;
+	agent->mode = agent->pending_mode;
+	agent->ice_tiebreaker = agent->pending_tiebreaker;
+}
+
 int agent_set_remote_description(juice_agent_t *agent, const char *sdp) {
 	conn_lock(agent);
 	JLOG_VERBOSE("Setting remote SDP description");
@@ -559,18 +672,26 @@ int agent_set_remote_description(juice_agent_t *agent, const char *sdp) {
 		return JUICE_ERR_INVALID;
 	}
 
-	if (*agent->remote.ice_ufrag) {
-		// There is already a remote description
-		if (strcmp(agent->remote.ice_ufrag, remote.ice_ufrag) == 0 &&
-		    strcmp(agent->remote.ice_pwd, remote.ice_pwd) == 0) {
-			JLOG_DEBUG("Remote description is already set, ignoring");
+	bool restart = *agent->remote.ice_ufrag != 0;
+	if (restart) {
+		bool same_ufrag = strcmp(agent->remote.ice_ufrag, remote.ice_ufrag) == 0;
+		bool same_pwd = strcmp(agent->remote.ice_pwd, remote.ice_pwd) == 0;
+		if (same_ufrag && same_pwd) {
+			int status = agent->pending_local ? JUICE_ERR_INVALID : JUICE_ERR_SUCCESS;
 			conn_unlock(agent);
-			return JUICE_ERR_SUCCESS;
+			return status;
 		}
-
-		JLOG_WARN("ICE restart is not supported");
-		conn_unlock(agent);
-		return JUICE_ERR_FAILED;
+		if (same_ufrag || same_pwd ||
+		    !credentials_are_valid(remote.ice_ufrag, remote.ice_pwd, ICE_MAX_CREDENTIAL_LEN)) {
+			conn_unlock(agent);
+			return JUICE_ERR_INVALID;
+		}
+		if (!can_restart(agent) ||
+		    (!agent->pending_local && prepare_restart(agent, NULL, NULL) != JUICE_ERR_SUCCESS)) {
+			conn_unlock(agent);
+			return JUICE_ERR_FAILED;
+		}
+		commit_restart(agent);
 	}
 
 	// Preserve existing candidates referenced by existing pairs.
@@ -603,6 +724,12 @@ int agent_set_remote_description(juice_agent_t *agent, const char *sdp) {
 		ice_candidate_t *remote = agent->remote.candidates + agent->remote.candidates_count - 1;
 		if (agent_add_candidate_pairs_for_remote(agent, remote))
 			JLOG_WARN("Failed to add candidate pair");
+	}
+
+	if (restart) {
+		agent_change_state(agent, agent->previous.expiry > current_timestamp()
+		                              ? JUICE_STATE_CONNECTED
+		                              : JUICE_STATE_CONNECTING);
 	}
 
 	conn_unlock(agent);
@@ -649,17 +776,31 @@ int agent_add_remote_candidate(juice_agent_t *agent, const char *sdp) {
 }
 
 int agent_set_local_ice_attributes(juice_agent_t *agent, const char *ufrag, const char *pwd) {
-	if (agent->conn_impl) {
-		JLOG_WARN("Unable to set ICE attributes, candidates gathering already started");
-		return JUICE_ERR_FAILED;
-	}
-
 	if (!credentials_are_valid(ufrag, pwd, ICE_MAX_LOCAL_UFRAG_LEN))
 		return JUICE_ERR_INVALID;
 
-	snprintf(agent->local.ice_ufrag, sizeof(agent->local.ice_ufrag), "%s", ufrag);
-	snprintf(agent->local.ice_pwd, sizeof(agent->local.ice_pwd), "%s", pwd);
-	return JUICE_ERR_SUCCESS;
+	conn_lock(agent);
+	int ret = JUICE_ERR_SUCCESS;
+	if (!agent->conn_impl) {
+		strcpy(agent->local.ice_ufrag, ufrag);
+		strcpy(agent->local.ice_pwd, pwd);
+	} else if (!can_restart(agent) || !*agent->remote.ice_ufrag) {
+		ret = JUICE_ERR_FAILED;
+	} else if (!strcmp(ufrag, agent->local.ice_ufrag) && !strcmp(pwd, agent->local.ice_pwd)) {
+		// Restoring the active credentials cancels an uncommitted local offer.
+		free(agent->pending_local);
+		agent->pending_local = NULL;
+	} else if (!strcmp(ufrag, agent->local.ice_ufrag) || !strcmp(pwd, agent->local.ice_pwd)) {
+		ret = JUICE_ERR_INVALID;
+	} else if (agent->pending_local) {
+		if (strcmp(ufrag, agent->pending_local->ice_ufrag) ||
+		    strcmp(pwd, agent->pending_local->ice_pwd))
+			ret = JUICE_ERR_FAILED;
+	} else {
+		ret = prepare_restart(agent, ufrag, pwd);
+	}
+	conn_unlock(agent);
+	return ret;
 }
 
 int agent_add_turn_server(juice_agent_t *agent, const juice_turn_server_t *turn_server) {
@@ -694,23 +835,28 @@ int agent_set_remote_gathering_done(juice_agent_t *agent) {
 }
 
 int agent_send(juice_agent_t *agent, const char *data, size_t size, int ds) {
-	// Try not to lock in the send path
-	agent_stun_entry_t *selected_entry = atomic_load(&agent->selected_entry);
-	if (!selected_entry) {
-		JLOG_ERROR("Send while ICE is not connected");
-		return -1;
+	// Snapshot the destination before a concurrent restart can recycle its entry.
+	// Never acquire the connection/registry lock while holding route_mutex.
+	mutex_lock(&agent->route_mutex);
+	agent_stun_entry_t *entry = atomic_load(&agent->selected_entry);
+	if (entry && !entry->relay_entry) {
+		addr_record_t dst = entry->record;
+		mutex_unlock(&agent->route_mutex);
+		return agent_direct_send(agent, &dst, data, size, ds);
 	}
+	mutex_unlock(&agent->route_mutex);
 
-	if (selected_entry->relay_entry) {
-		// The datagram should be sent through the relay, use a channel to minimize overhead
-		conn_lock(agent); // We have to lock
-		int ret = agent_channel_send(agent, selected_entry->relay_entry, &selected_entry->record,
-		                             data, size, ds);
-		conn_unlock(agent);
-		return ret;
+	conn_lock(agent);
+	entry = atomic_load(&agent->selected_entry);
+	int ret = -1;
+	if (entry || agent->previous.expiry > current_timestamp()) {
+		agent_stun_entry_t *relay = entry ? entry->relay_entry : agent->previous.relay;
+		addr_record_t dst = entry ? entry->record : agent->previous.record;
+		ret = relay ? agent_channel_send(agent, relay, &dst, data, size, ds)
+		            : agent_direct_send(agent, &dst, data, size, ds);
 	}
-
-	return agent_direct_send(agent, &selected_entry->record, data, size, ds);
+	conn_unlock(agent);
+	return ret;
 }
 
 int agent_direct_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
@@ -789,8 +935,16 @@ juice_state_t agent_get_state(juice_agent_t *agent) {
 int agent_get_selected_candidate_pair(juice_agent_t *agent, ice_candidate_t *local,
                                       ice_candidate_t *remote) {
 	conn_lock(agent);
+	if (agent->previous.expiry && agent->previous.expiry > current_timestamp()) {
+		if (local)
+			*local = agent->previous.local;
+		if (remote)
+			*remote = agent->previous.remote;
+		conn_unlock(agent);
+		return 0;
+	}
 	ice_candidate_pair_t *pair = agent->selected_pair;
-	if (!pair) {
+	if (!pair || agent->awaiting_nomination || agent->state == JUICE_STATE_FAILED) {
 		conn_unlock(agent);
 		return -1;
 	}
@@ -815,8 +969,91 @@ int agent_conn_recv(juice_agent_t *agent, char *buf, size_t len, const addr_reco
 
 int agent_conn_fail(juice_agent_t *agent) {
 	agent_change_state(agent, JUICE_STATE_FAILED);
-	atomic_store(&agent->selected_entry, NULL); // disallow sending
 	return 0;
+}
+
+static bool previous_path_matches(const agent_previous_route_t *previous, const addr_record_t *src,
+                                  const addr_record_t *relayed) {
+	return addr_record_is_equal(&previous->record, src, true) &&
+	       ((!relayed && !previous->relay) ||
+	        (relayed && previous->relay &&
+	         addr_record_is_equal(&previous->local.resolved, relayed, true)));
+}
+
+// Use only the previous generation's credentials and transport. These messages
+// must not generate peer-reflexive candidates or change the new ICE role.
+static int send_previous_binding(juice_agent_t *agent, const uint8_t *response_id) {
+	agent_previous_route_t *path = &agent->previous;
+	agent_previous_consent_t *consent = &path->consent;
+	stun_message_t msg = {0};
+	msg.msg_method = STUN_METHOD_BINDING;
+	const char *password = NULL;
+	if (response_id) {
+		msg.msg_class = STUN_CLASS_RESP_SUCCESS;
+		memcpy(msg.transaction_id, response_id, sizeof(msg.transaction_id));
+		msg.mapped = path->record;
+		password = consent->local_pwd;
+	} else {
+		juice_random(msg.transaction_id, sizeof(msg.transaction_id));
+#if defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS
+		msg.msg_class = STUN_CLASS_INDICATION;
+#else
+		msg.msg_class = STUN_CLASS_REQUEST;
+		strcpy(msg.credentials.username, consent->request_user);
+		password = consent->remote_pwd;
+		msg.priority = ice_compute_priority(ICE_CANDIDATE_TYPE_PEER_REFLEXIVE,
+		                                    path->record.addr.ss_family, 1, 0, false);
+		msg.has_ice_controlling = consent->mode == AGENT_MODE_CONTROLLING;
+		msg.has_ice_controlled = !msg.has_ice_controlling;
+		msg.ice_controlling = msg.ice_controlled = consent->tiebreaker;
+		agent_consent_probe_t *probe = &consent->probes[consent->index];
+		consent->index = (consent->index + 1) % MAX_CONSENT_PROBES;
+		memcpy(probe->id, msg.transaction_id, sizeof(probe->id));
+		probe->expires = current_timestamp() + CONSENT_TIMEOUT;
+#endif
+	}
+	char buffer[BUFFER_SIZE];
+	int len = stun_write(buffer, sizeof(buffer), &msg, password);
+	if (len < 1)
+		return -1;
+	return path->relay
+	           ? agent_channel_send(agent, path->relay, &path->record, buffer, (size_t)len, 0)
+	           : agent_direct_send(agent, &path->record, buffer, (size_t)len, 0);
+}
+
+static bool handle_previous_binding(juice_agent_t *agent, void *buf, size_t size,
+                                    const stun_message_t *msg, const addr_record_t *src,
+                                    const addr_record_t *relayed) {
+	agent_previous_route_t *path = &agent->previous;
+	agent_previous_consent_t *consent = &path->consent;
+	timestamp_t now = current_timestamp();
+	if (path->expiry <= now || !previous_path_matches(path, src, relayed))
+		return false;
+	if (msg->msg_class == STUN_CLASS_REQUEST) {
+		if (strcmp(msg->credentials.username, consent->response_user))
+			return false;
+		if (stun_check_integrity(buf, size, msg, consent->local_pwd))
+			send_previous_binding(agent, msg->transaction_id);
+		return true;
+	}
+	if (!STUN_IS_RESPONSE(msg->msg_class))
+		return false;
+	for (int i = 0; i < MAX_CONSENT_PROBES; ++i) {
+		agent_consent_probe_t *probe = &consent->probes[i];
+		if (probe->expires <= now || memcmp(probe->id, msg->transaction_id, sizeof(probe->id)))
+			continue;
+		if (!stun_check_integrity(buf, size, msg, consent->remote_pwd))
+			return true;
+		probe->expires = 0;
+		if (msg->msg_class == STUN_CLASS_RESP_SUCCESS)
+			path->expiry = now + CONSENT_TIMEOUT;
+		else if (msg->error_code == 403)
+			// An authenticated STUN 403 response revokes consent immediately.
+			// See https://www.rfc-editor.org/rfc/rfc7675.html#section-5.2
+			path->expiry = now;
+		return true;
+	}
+	return false;
 }
 
 int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
@@ -856,6 +1093,13 @@ int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t
 		} else {
 			JLOG_DEBUG("Received non-STUN datagram from %s", src_str);
 		}
+	}
+	agent_previous_route_t *previous = &agent->previous;
+	timestamp_t until = previous->expiry ? previous->expiry : previous->receive_until;
+	if (until > current_timestamp() && previous_path_matches(previous, src, relayed)) {
+		if (agent->config.cb_recv)
+			agent->config.cb_recv(agent, buf, len, agent->config.user_ptr);
+		return 0;
 	}
 	agent_stun_entry_t *entry = agent_find_entry_from_record(agent, src, relayed);
 	if (!entry) {
@@ -930,6 +1174,37 @@ int agent_conn_tcp_state(juice_agent_t *agent, const addr_record_t *dst, tcp_sta
 
 	JLOG_WARN("No entry found for TCP address");
 	return -1;
+}
+
+static void update_previous_route(juice_agent_t *agent, bool nominated, timestamp_t now,
+                                  timestamp_t *next_timestamp) {
+	agent_previous_route_t *previous = &agent->previous;
+	if (previous->receive_until && now >= previous->receive_until)
+		memset(previous, 0, sizeof(*previous));
+	if (!previous->expiry)
+		return;
+
+	if (nominated || now >= previous->expiry) {
+		// The controlling peer may finish first. Accept in-flight packets only from the old tuple.
+		previous->receive_until = previous->expiry;
+		if (previous->receive_until > now + NOMINATION_TIMEOUT)
+			previous->receive_until = now + NOMINATION_TIMEOUT;
+		previous->expiry = 0;
+		memset(&previous->consent, 0, sizeof(previous->consent));
+		if (!nominated)
+			agent_change_state(agent, JUICE_STATE_CONNECTING);
+		return;
+	}
+
+	agent_previous_consent_t *consent = &previous->consent;
+	if (consent->next && now >= consent->next) {
+		send_previous_binding(agent, NULL);
+		consent->next = now + consent_period();
+	}
+	if (consent->next && *next_timestamp > consent->next)
+		*next_timestamp = consent->next;
+	if (*next_timestamp > previous->expiry)
+		*next_timestamp = previous->expiry;
 }
 
 int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
@@ -1098,10 +1373,15 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 	}
 
 	int pending_count = 0;
+	bool nominating = false;
 	ice_candidate_pair_t *nominated_pair = NULL;
 	ice_candidate_pair_t *selected_pair = NULL;
 	for (int i = 0; i < agent->candidate_pairs_count; ++i) {
 		ice_candidate_pair_t *pair = agent->ordered_pairs[i];
+		// Do not send a second USE-CANDIDATE while the first is outstanding,
+		// even if a better pair succeeds before the nomination response.
+		if (pair->nomination_requested && pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED)
+			nominating = true;
 		if (pair->nominated) {
 			// RFC 8445 8.1.1. Nominating Pairs:
 			// If more than one candidate pair is nominated by the controlling agent, and if the
@@ -1156,10 +1436,15 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 	if (nominated_pair && nominated_pair->state == ICE_CANDIDATE_PAIR_STATE_FAILED) {
 		JLOG_WARN("Lost connectivity");
 		agent_change_state(agent, JUICE_STATE_FAILED);
-		atomic_store(&agent->selected_entry, NULL); // disallow sending
 		return 0;
 	}
 
+	update_previous_route(agent, nominated_pair != NULL, now, next_timestamp);
+
+	if (nominated_pair && agent->awaiting_nomination) {
+		agent->awaiting_nomination = false;
+		agent->selected_pair = NULL; // publish before notifying the caller
+	}
 	if (selected_pair) {
 		// Change selected entry if this is a new selected pair
 		if (agent->selected_pair != selected_pair) {
@@ -1169,11 +1454,12 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 
 			// Start nomination timer if controlling
 			if (agent->mode == AGENT_MODE_CONTROLLING)
-				agent->nomination_timestamp = now + NOMINATION_TIMEOUT;
+				agent->nomination_started = now;
 
 			for (int i = 0; i < agent->entries_count; ++i) {
 				agent_stun_entry_t *entry = agent->entries + i;
-				if (entry->pair == selected_pair) {
+				if (entry->pair == selected_pair && !agent->awaiting_nomination &&
+				    !agent->previous.expiry) {
 					atomic_store(&agent->selected_entry, entry);
 					break;
 				}
@@ -1223,12 +1509,16 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 			}
 
 		} else {
-			// Connected
-			agent_change_state(agent, JUICE_STATE_CONNECTED);
+			// While the restart checklist is running, the previous pair remains selected.
+			// See https://www.rfc-editor.org/rfc/rfc8445.html#section-12.1
+			if (!agent->awaiting_nomination || agent->previous.expiry)
+				agent_change_state(agent, JUICE_STATE_CONNECTED);
 
-			if (agent->mode == AGENT_MODE_CONTROLLING && !selected_pair->nomination_requested) {
-				if (pending_count == 0 ||
-				    (agent->nomination_timestamp && now >= agent->nomination_timestamp)) {
+			if (agent->mode == AGENT_MODE_CONTROLLING && !nominating) {
+				if (!agent->nomination_started)
+					agent->nomination_started = now;
+				timestamp_t deadline = agent->nomination_started + NOMINATION_TIMEOUT;
+				if (pending_count == 0 || now >= deadline) {
 					// Nominate selected
 					JLOG_DEBUG("Requesting pair nomination (controlling)");
 					selected_pair->nomination_requested = true;
@@ -1242,9 +1532,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 							break;
 						}
 					}
-				} else if (agent->nomination_timestamp &&
-				           *next_timestamp > agent->nomination_timestamp) {
-					*next_timestamp = agent->nomination_timestamp;
+				} else if (*next_timestamp > deadline) {
+					*next_timestamp = deadline;
 				}
 			}
 		}
@@ -1255,7 +1544,6 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 		if (now >= agent->pac_timestamp) {
 			JLOG_INFO("Connectivity timer expired");
 			agent_change_state(agent, JUICE_STATE_FAILED);
-			atomic_store(&agent->selected_entry, NULL); // disallow sending
 			return 0;
 		} else if (*next_timestamp > agent->pac_timestamp) {
 			*next_timestamp = agent->pac_timestamp;
@@ -1272,7 +1560,7 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 #else
 		if (entry->state == AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE && entry->pair &&
 		    *next_timestamp > entry->pair->consent_expiry)
-			*next_timestamp = selected_pair->consent_expiry;
+			*next_timestamp = entry->pair->consent_expiry;
 #endif
 	}
 
@@ -1282,9 +1570,17 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 void agent_change_state(juice_agent_t *agent, juice_state_t state) {
 	if (state != agent->state) {
 		JLOG_INFO("Changing state to %s", juice_state_to_string(state));
+		if (state == JUICE_STATE_FAILED) {
+			memset(&agent->previous, 0, sizeof(agent->previous));
+			atomic_store(&agent->selected_entry, NULL);
+		}
 		agent->state = state;
-		if (agent->config.cb_state_changed)
+		if (agent->config.cb_state_changed) {
+			bool notifying = agent->notifying_callback;
+			agent->notifying_callback = true;
 			agent->config.cb_state_changed(agent, state, agent->config.user_ptr);
+			agent->notifying_callback = notifying;
+		}
 	}
 }
 
@@ -1381,12 +1677,15 @@ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_messa
                         const addr_record_t *src, const addr_record_t *relayed) {
 	if (msg->msg_method == STUN_METHOD_BINDING && msg->has_integrity) {
 		JLOG_VERBOSE("STUN message is from the remote peer");
+		if (agent->previous.expiry && handle_previous_binding(agent, buf, size, msg, src, relayed))
+			return 0;
 		// Verify the message now
 		if (agent_verify_stun_binding(agent, buf, size, msg)) {
 			JLOG_WARN("STUN message verification failed");
 			return -1;
 		}
-		if (agent_add_remote_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE,
+		if (msg->msg_class == STUN_CLASS_REQUEST &&
+		    agent_add_remote_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE,
 		                                         msg->priority, src)) {
 			JLOG_WARN("Failed to add remote peer reflexive candidate from STUN message");
 		}
@@ -2593,12 +2892,7 @@ void agent_arm_keepalive(juice_agent_t *agent, agent_stun_entry_t *entry) {
 		period = STUN_KEEPALIVE_PERIOD;
 		break;
 	default:
-#if defined(JUICE_DISABLE_CONSENT_FRESHNESS) && JUICE_DISABLE_CONSENT_FRESHNESS
-		period = STUN_KEEPALIVE_PERIOD;
-#else
-		period = MIN_CONSENT_CHECK_PERIOD +
-		         juice_rand32() % (MAX_CONSENT_CHECK_PERIOD - MIN_CONSENT_CHECK_PERIOD + 1);
-#endif
+		period = consent_period();
 		break;
 	}
 
