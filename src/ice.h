@@ -84,6 +84,7 @@ typedef struct ice_candidate_pair {
 	ice_candidate_pair_state_t state;
 	bool nominated;
 	bool nomination_requested;
+	timestamp_t check_started; // first request, including time spent on retries
 	timestamp_t consent_expiry;
 } ice_candidate_pair_t;
 

@@ -162,7 +162,96 @@ cleanup:
 }
 #endif
 
+static int run_pending_permission(void) {
+	int result = -1;
+	agent_turn_state_t turn = {0};
+	juice_agent_t *a = calloc(1, sizeof(*a));
+	CHECK(a);
+	if (turn_init_map(&turn.map, 4)) {
+		free(a);
+		return -1;
+	}
+	a->state = JUICE_STATE_CONNECTING;
+	a->entries_count = 2;
+	agent_stun_entry_t *relay = &a->entries[0], *check = &a->entries[1];
+	relay->type = AGENT_STUN_ENTRY_TYPE_RELAY;
+	relay->state = AGENT_STUN_ENTRY_STATE_SUCCEEDED;
+	relay->turn = &turn;
+	check->type = AGENT_STUN_ENTRY_TYPE_CHECK;
+	check->state = AGENT_STUN_ENTRY_STATE_PENDING;
+	check->pair = &a->candidate_pairs[0];
+	check->pair->remote = &a->remote.candidates[0];
+	check->pair->remote->transport = ICE_CANDIDATE_TRANSPORT_UDP;
+	check->relay_entry = relay;
+	check->record.addr.ss_family = AF_INET;
+	check->record.len = sizeof(struct sockaddr_in);
+	((struct sockaddr_in *)&check->record.addr)->sin_addr.s_addr = htonl(0x7f000001);
+	timestamp_t now = current_timestamp(), next;
+	check->next_transmission = now + 10000;
+	CHECK(!agent_bookkeeping(a, &next) && next == check->next_transmission);
+	a->network_changed = true;
+	CHECK(!agent_bookkeeping(a, &next) && next == check->next_transmission - STUN_PACING_TIME);
+
+	// A pending permission defers a due check without consuming a retry.
+	check->next_transmission = now;
+	check->permission_deadline = now + 10000;
+	check->retransmissions = MAX_STUN_CHECK_RETRANSMISSION_COUNT;
+	CHECK(!agent_bookkeeping(a, &next) && next == check->permission_deadline);
+	CHECK(!check->pair->check_started &&
+	      check->retransmissions == MAX_STUN_CHECK_RETRANSMISSION_COUNT);
+	stun_message_t reply = {0};
+	reply.msg_class = STUN_CLASS_RESP_SUCCESS;
+	reply.msg_method = STUN_METHOD_CREATE_PERMISSION;
+	addr_record_t other = check->record;
+	((struct sockaddr_in *)&other.addr)->sin_addr.s_addr = htonl(0x7f000002);
+	CHECK(turn_set_random_permission_transaction_id(&turn.map, &other, reply.transaction_id));
+	CHECK(!agent_process_turn_create_permission(a, &reply, relay));
+	CHECK(check->next_transmission == check->permission_deadline);
+	CHECK(
+	    turn_set_random_permission_transaction_id(&turn.map, &check->record, reply.transaction_id));
+	CHECK(!agent_process_turn_create_permission(a, &reply, relay));
+	CHECK(check->next_transmission < check->permission_deadline);
+	CHECK(!check->pair->check_started && !atomic_load(&a->selected_entry));
+	result = 0;
+cleanup:
+	turn_destroy_map(&turn.map);
+	free(a);
+	return result;
+}
+
+static int run_pending_channel(void) {
+	int result = -1;
+	turn_map_t map;
+	if (turn_init_map(&map, 4))
+		return -1;
+	addr_record_t dst = {0};
+	dst.addr.ss_family = AF_INET;
+	dst.len = sizeof(struct sockaddr_in);
+	((struct sockaddr_in *)&dst.addr)->sin_port = htons(1234);
+	uint16_t channel = 0, pending = 0;
+	uint8_t id[STUN_TRANSACTION_ID_SIZE];
+	CHECK(turn_bind_random_channel(&map, &dst, &channel, 0));
+	CHECK(!turn_get_pending_channel(&map, &dst, NULL));
+	CHECK(turn_set_random_channel_transaction_id(&map, &dst, id, 0));
+	CHECK(!turn_get_pending_channel(&map, &dst, NULL));
+	CHECK(turn_set_random_channel_transaction_id(&map, &dst, id, 10000));
+	CHECK(turn_get_pending_channel(&map, &dst, &pending) && pending == channel);
+	CHECK(!turn_get_bound_channel(&map, &dst, NULL));
+	addr_record_t other = dst;
+	((struct sockaddr_in *)&other.addr)->sin_port = htons(2345);
+	CHECK(!turn_get_pending_channel(&map, &other, NULL));
+	CHECK(turn_bind_current_channel(&map, id, NULL, 10000));
+	CHECK(!turn_get_pending_channel(&map, &dst, NULL));
+	CHECK(turn_get_bound_channel(&map, &dst, &pending) && pending == channel);
+	result = 0;
+cleanup:
+	turn_destroy_map(&map);
+	return result;
+}
+
 int test_restart_turn(void) {
+	if (run_pending_permission() || run_pending_channel())
+		return -1;
 #ifndef NO_SERVER
 	return run_regather();
 #else

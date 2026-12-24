@@ -117,6 +117,7 @@ typedef struct agent_stun_entry {
 	addr_record_t relayed;
 	uint8_t transaction_id[STUN_TRANSACTION_ID_SIZE];
 	timestamp_t next_transmission;
+	timestamp_t permission_deadline; // one-shot wait before the first relayed check
 	timediff_t retransmission_timeout;
 	int retransmissions;
 	bool transaction_id_expired;

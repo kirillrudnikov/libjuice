@@ -62,6 +62,7 @@ typedef enum turn_entry_type {
 typedef struct turn_entry {
 	turn_entry_type_t type;
 	timestamp_t timestamp;
+	timestamp_t bind_retry_at; // client only, independent of confirmed channel lifetime
 	addr_record_t record;
 	uint8_t transaction_id[STUN_TRANSACTION_ID_SIZE];
 	uint16_t channel;
@@ -94,6 +95,7 @@ bool turn_bind_current_channel(turn_map_t *map, const uint8_t *transaction_id,
                                const addr_record_t *record, // record may be NULL
                                timediff_t duration);
 bool turn_get_channel(turn_map_t *map, const addr_record_t *record, uint16_t *channel);
+bool turn_get_pending_channel(turn_map_t *map, const addr_record_t *record, uint16_t *channel);
 bool turn_get_bound_channel(turn_map_t *map, const addr_record_t *record, uint16_t *channel);
 bool turn_find_channel(turn_map_t *map, uint16_t channel, addr_record_t *record);
 bool turn_find_bound_channel(turn_map_t *map, uint16_t channel, addr_record_t *record);
@@ -105,7 +107,7 @@ bool turn_set_channel_transaction_id(turn_map_t *map, const addr_record_t *recor
 bool turn_set_random_permission_transaction_id(turn_map_t *map, const addr_record_t *record,
                                                uint8_t *transaction_id);
 bool turn_set_random_channel_transaction_id(turn_map_t *map, const addr_record_t *record,
-                                            uint8_t *transaction_id);
+                                            uint8_t *transaction_id, timediff_t retry_delay);
 bool turn_retrieve_transaction_id(turn_map_t *map, const uint8_t *transaction_id,
                               addr_record_t *record);
 #endif

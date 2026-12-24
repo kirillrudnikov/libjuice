@@ -68,12 +68,24 @@ nominated path becomes unavailable, sending resumes only after a new nomination.
 The previous path can still receive in-flight datagrams for up to two seconds
 after switching, bounded by the previous consent deadline. Failure clears it.
 
+A TURN ChannelBind may start in parallel with nomination. Until the binding is
+confirmed, packets with an existing TURN permission and room for STUN framing
+can use Send indications. This does not bypass ICE consent. Pending binds are
+tracked per destination and retried on demand after 500 ms.
+
 For a change of interfaces use a wildcard UDP bind. A socket bound to a specific IP
 cannot move. When the local network changes, server addresses resolved during initial
 gathering are reused. The new checklist gets fresh mapped addresses and TURN allocations.
 The old network's relay and permissions are never used by the new checklist. Existing
 allocations on an unreachable network expire at the server. Check the resulting candidate
 types before relying on a relay. Gathering completion alone does not guarantee success.
+
+On a replacement network, the first UDP connectivity check through each new
+relay path can prepare its TURN permission one pacing slot in advance. If the
+check is due before the permission response arrives, it waits up to one initial
+RTO from the request. A confirmed permission wakes only the corresponding
+checks. If the response is lost, the regular send path retries permission setup.
+This does not change the ICE retransmission budget or authorize application data.
 
 If the application detects a new NAT mapping with unchanged local IPs, call
 `juice_request_regather` before initiating or accepting the next restart. Use this

@@ -36,6 +36,11 @@
 #define BIND_LIFETIME 600000 // ms
 
 #define BUFFER_SIZE 4096
+
+// A Send indication needs at most 71 bytes beyond the payload: STUN header (20),
+// IPv6 XOR-PEER-ADDRESS (24), DATA header and padding (4 + 3), SOFTWARE (12)
+// and FINGERPRINT (8). Leave room for optional attributes.
+#define TURN_SEND_INDICATION_RESERVE 128
 #define DEFAULT_MAX_RECORDS_COUNT 8
 
 static char *alloc_string_copy(const char *orig, bool *alloc_failed) {
@@ -1082,13 +1087,13 @@ int agent_relay_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr
 	msg.data_size = size;
 
 	char buffer[BUFFER_SIZE];
-	size = stun_write(buffer, BUFFER_SIZE, &msg, NULL); // no password
-	if (size <= 0) {
+	int len = stun_write(buffer, BUFFER_SIZE, &msg, NULL); // no password
+	if (len <= 0) {
 		JLOG_ERROR("STUN message write failed");
 		return -1;
 	}
 
-	return agent_direct_send(agent, &entry->record, buffer, size, ds);
+	return agent_direct_send(agent, &entry->record, buffer, len, ds);
 }
 
 int agent_channel_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr_record_t *record,
@@ -1098,11 +1103,21 @@ int agent_channel_send(juice_agent_t *agent, agent_stun_entry_t *entry, const ad
 		return -1;
 	}
 
-	// Send ChannelBind if necessary
+	turn_map_t *map = &entry->turn->map;
 	uint16_t channel;
-	if (!turn_get_bound_channel(&entry->turn->map, record, &channel))
-		if (agent_send_turn_channel_bind_request(agent, entry, record, ds, &channel) < 0)
+	if (!turn_get_bound_channel(map, record, &channel)) {
+		// Use Send indications only with permission for the peer IP address.
+		// See https://www.rfc-editor.org/rfc/rfc8656.html#section-11.1
+		// Allow for STUN framing. Large packets still use the compact ChannelData.
+		bool can_indicate =
+		    size <= BUFFER_SIZE - TURN_SEND_INDICATION_RESERVE && turn_has_permission(map, record);
+		if (!turn_get_pending_channel(map, record, &channel) &&
+		    agent_send_turn_channel_bind_request(agent, entry, record, ds, &channel) < 0 &&
+		    !can_indicate)
 			return -1;
+		if (can_indicate)
+			return agent_relay_send(agent, entry, record, data, size, ds);
+	}
 
 	JLOG_VERBOSE("Sending datagram via TURN ChannelData, channel=0x%hX, size=%d", channel, size);
 
@@ -1330,6 +1345,7 @@ void agent_register_entry_for_candidate_pair(juice_agent_t *agent, ice_candidate
 	entry->pair = pair;
 	entry->record = pair->remote->resolved;
 	entry->relay_entry = relay_entry;
+	entry->permission_deadline = 0;
 	juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
 	entry->transaction_id_expired = false;
 	++agent->entries_count;
@@ -1399,6 +1415,48 @@ static void update_previous_route(juice_agent_t *agent, bool nominated, timestam
 		*next_timestamp = previous->expiry;
 }
 
+static void prepare_relay_channel(juice_agent_t *agent, agent_stun_entry_t *entry) {
+	agent_stun_entry_t *relay = entry->relay_entry;
+	if (!agent->previous.expiry || !relay || !relay->turn)
+		return;
+	turn_map_t *map = &relay->turn->map;
+	if (!turn_get_bound_channel(map, &entry->record, NULL) &&
+	    !turn_get_pending_channel(map, &entry->record, NULL))
+		agent_send_turn_channel_bind_request(agent, relay, &entry->record, 0, NULL);
+}
+
+// On a new network, TURN has no permissions from the old allocation. Sending
+// CreatePermission and a Binding request back-to-back loses the check if the
+// Send indication arrives first. Use the preceding pacing slot for permission
+// setup. Do not start the check's RTO until we actually transmit the check.
+static void prepare_relay_check(juice_agent_t *agent, agent_stun_entry_t *entry, timestamp_t now,
+                                timestamp_t *next_timestamp) {
+	agent_stun_entry_t *relay = entry->relay_entry;
+	if (!agent->network_changed || !relay || !relay->turn || !entry->pair ||
+	    entry->pair->check_started || entry_is_tcp(entry))
+		return;
+
+	if (!entry->permission_deadline) {
+		timestamp_t start = entry->next_transmission - STUN_PACING_TIME;
+		if (start > now) {
+			if (*next_timestamp > start)
+				*next_timestamp = start;
+			return;
+		}
+		if (turn_has_permission(&relay->turn->map, &entry->record) ||
+		    agent_send_turn_create_permission_request(agent, relay, &entry->record, 0))
+			return;
+
+		entry->permission_deadline = now + MIN_STUN_RETRANSMISSION_TIMEOUT;
+	}
+
+	// A lost permission response must not stall ICE. At the deadline the
+	// normal relay send path can retry CreatePermission and run the check.
+	if (entry->next_transmission <= now && now < entry->permission_deadline &&
+	    !turn_has_permission(&relay->turn->map, &entry->record))
+		entry->next_transmission = entry->permission_deadline;
+}
+
 int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 	JLOG_VERBOSE("Bookkeeping...");
 
@@ -1416,6 +1474,7 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 			continue;
 
 		if (entry->state == AGENT_STUN_ENTRY_STATE_PENDING) { // STUN transmission or retransmission
+			prepare_relay_check(agent, entry, now, next_timestamp);
 			if (entry->next_transmission > now)
 				continue;
 
@@ -1463,6 +1522,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 				}
 
 				if (ret >= 0) {
+					if (entry->pair && !entry->pair->check_started)
+						entry->pair->check_started = now;
 					--entry->retransmissions;
 					if (entry->retransmissions < 0) {
 						entry->next_transmission = now + LAST_STUN_RETRANSMISSION_TIMEOUT;
@@ -1721,6 +1782,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 					for (int i = 0; i < agent->entries_count; ++i) {
 						agent_stun_entry_t *entry = agent->entries + i;
 						if (entry->pair && entry->pair == selected_pair) {
+							// Prepare TURN in parallel with USE-CANDIDATE.
+							prepare_relay_channel(agent, entry);
 							entry->state =
 							    AGENT_STUN_ENTRY_STATE_PENDING;      // we don't want keepalives
 							entry->transaction_id_expired = true;    // this is a new request
@@ -2663,7 +2726,7 @@ int agent_send_turn_allocate_request(juice_agent_t *agent, const agent_stun_entr
 
 int agent_process_turn_create_permission(juice_agent_t *agent, const stun_message_t *msg,
                                          agent_stun_entry_t *entry) {
-	(void)(agent);
+	// Permissions belong to an allocation, even when two relays share the same peer.
 	if (entry->type != AGENT_STUN_ENTRY_TYPE_RELAY) {
 		JLOG_WARN("Received TURN CreatePermission message for a non-relay entry, ignoring");
 		return -1;
@@ -2679,6 +2742,19 @@ int agent_process_turn_create_permission(juice_agent_t *agent, const stun_messag
 		if (!turn_set_permission(&entry->turn->map, msg->transaction_id, NULL,
 		                         PERMISSION_LIFETIME / 2))
 			JLOG_WARN("Transaction ID from TURN CreatePermission response does not match");
+		else if (agent->network_changed) {
+			// Wake only deferred checks on this allocation whose permission is
+			// confirmed. A check with a future pacing slot keeps that slot.
+			for (int i = 0; i < agent->entries_count; ++i) {
+				agent_stun_entry_t *check = &agent->entries[i];
+				if (check->relay_entry == entry && check->permission_deadline &&
+				    check->next_transmission == check->permission_deadline &&
+				    check->state == AGENT_STUN_ENTRY_STATE_PENDING && check->pair &&
+				    !check->pair->check_started &&
+				    turn_has_permission(&entry->turn->map, &check->record))
+					agent_arm_transmission(agent, check, 0);
+			}
+		}
 		break;
 	}
 	case STUN_CLASS_RESP_ERROR: {
@@ -2842,7 +2918,8 @@ int agent_send_turn_channel_bind_request(juice_agent_t *agent, agent_stun_entry_
 	memset(&msg, 0, sizeof(msg));
 	msg.msg_class = STUN_CLASS_REQUEST;
 	msg.msg_method = STUN_METHOD_CHANNEL_BIND;
-	if (!turn_set_random_channel_transaction_id(&entry->turn->map, record, msg.transaction_id))
+	if (!turn_set_random_channel_transaction_id(&entry->turn->map, record, msg.transaction_id,
+	                                            MIN_STUN_RETRANSMISSION_TIMEOUT))
 		return -1;
 
 	msg.credentials = entry->turn->credentials;

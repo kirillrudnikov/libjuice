@@ -354,6 +354,17 @@ bool turn_get_channel(turn_map_t *map, const addr_record_t *record, uint16_t *ch
 	return true;
 }
 
+bool turn_get_pending_channel(turn_map_t *map, const addr_record_t *record, uint16_t *channel) {
+	turn_entry_t *entry = find_entry(map, record, TURN_ENTRY_TYPE_CHANNEL, false);
+	if (!entry || entry->type != TURN_ENTRY_TYPE_CHANNEL || !entry->channel ||
+	    !entry->fresh_transaction_id || current_timestamp() >= entry->bind_retry_at)
+		return false;
+
+	if (channel)
+		*channel = entry->channel;
+	return true;
+}
+
 bool turn_get_bound_channel(turn_map_t *map, const addr_record_t *record, uint16_t *channel) {
 	turn_entry_t *entry = find_entry(map, record, TURN_ENTRY_TYPE_CHANNEL, false);
 	if (!entry || entry->type != TURN_ENTRY_TYPE_CHANNEL)
@@ -492,8 +503,14 @@ bool turn_set_random_permission_transaction_id(turn_map_t *map, const addr_recor
 }
 
 bool turn_set_random_channel_transaction_id(turn_map_t *map, const addr_record_t *record,
-                                            uint8_t *transaction_id) {
-	return set_random_transaction_id(map, TURN_ENTRY_TYPE_CHANNEL, record, transaction_id);
+                                            uint8_t *transaction_id, timediff_t retry_delay) {
+	if (!set_random_transaction_id(map, TURN_ENTRY_TYPE_CHANNEL, record, transaction_id))
+		return false;
+	turn_entry_t *entry = find_entry(map, record, TURN_ENTRY_TYPE_CHANNEL, false);
+	if (!entry)
+		return false;
+	entry->bind_retry_at = current_timestamp() + retry_delay;
+	return true;
 }
 
 bool turn_retrieve_transaction_id(turn_map_t *map, const uint8_t *transaction_id,
