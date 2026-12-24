@@ -1415,6 +1415,75 @@ static void update_previous_route(juice_agent_t *agent, bool nominated, timestam
 		*next_timestamp = previous->expiry;
 }
 
+static inline bool pair_is_relayed(const ice_candidate_pair_t *pair) {
+	return pair->local && pair->local->type == ICE_CANDIDATE_TYPE_RELAYED;
+}
+
+// A direct local socket can still reach a remote relay.
+static bool pair_uses_relay(const ice_candidate_pair_t *pair) {
+	return pair_is_relayed(pair) ||
+	       (pair->remote && pair->remote->type == ICE_CANDIDATE_TYPE_RELAYED);
+}
+
+static bool can_shorten_network_change_delay(const juice_agent_t *agent,
+                                             const ice_candidate_pair_t *pair) {
+	return agent->network_changed && agent->awaiting_nomination && !agent->previous.expiry &&
+	       pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED &&
+	       pair->consent_expiry > agent->nomination_started && pair->remote &&
+	       pair->remote->transport == ICE_CANDIDATE_TRANSPORT_UDP;
+}
+
+// If the peer replaced its sole UDP relay and we kept our only allocation,
+// a pending socket-to-relay check cannot produce a direct path.
+static bool can_nominate_replacement_relay(juice_agent_t *agent, const ice_candidate_pair_t *pair) {
+	return agent->previous.relay && agent->previous.remote.type == ICE_CANDIDATE_TYPE_RELAYED &&
+	       agent->remote.candidates_count == 1 && pair->remote == agent->remote.candidates &&
+	       pair->remote->type == ICE_CANDIDATE_TYPE_RELAYED &&
+	       pair->remote->transport == ICE_CANDIDATE_TRANSPORT_UDP && pair_is_relayed(pair) &&
+	       ice_candidates_count(&agent->local, ICE_CANDIDATE_TYPE_RELAYED) == 1 &&
+	       addr_record_is_equal(&pair->local->resolved, &agent->previous.local.resolved, true) &&
+	       pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED &&
+	       pair->consent_expiry > agent->nomination_started;
+}
+
+// The controlling agent decides how long to wait before nominating a pair.
+// See https://www.rfc-editor.org/rfc/rfc8445.html#section-8.1.1
+timediff_t agent_nomination_delay(juice_agent_t *agent, const ice_candidate_pair_t *pair,
+                                  bool direct_pending) {
+	if (!agent->remote.finished || !agent->gathering_done || !pair_uses_relay(pair) ||
+	    !pair->check_started || pair->check_started > agent->nomination_started)
+		return NOMINATION_TIMEOUT;
+
+	// After a network change the previous nominated route cannot carry data.
+	// Nominate a verified relay immediately unless a better direct path is
+	// still being checked. Give that path one minimum RTO plus the observed
+	// check duration and a pacing interval. Do not change STUN retransmissions.
+	timediff_t elapsed = agent->nomination_started - pair->check_started;
+	if (can_shorten_network_change_delay(agent, pair)) {
+		if (!direct_pending)
+			return 0;
+		timediff_t grace = MIN_STUN_RETRANSMISSION_TIMEOUT + STUN_PACING_TIME;
+		return elapsed >= NOMINATION_TIMEOUT - grace ? NOMINATION_TIMEOUT : grace + elapsed;
+	}
+
+	if (!agent->previous.expiry || direct_pending ||
+	    ice_find_candidate_from_addr(&agent->remote, &agent->previous.remote.resolved,
+	                                 ICE_CANDIDATE_TYPE_UNKNOWN))
+		return NOMINATION_TIMEOUT;
+
+	if (can_nominate_replacement_relay(agent, pair))
+		return 0;
+
+	// Use elapsed check time rather than an RTT sample. Retries and TURN setup
+	// increase the wait. Neither the STUN RTO nor consent timers are changed.
+	if (elapsed >= NOMINATION_TIMEOUT / 2)
+		return NOMINATION_TIMEOUT;
+	timediff_t delay = 2 * elapsed + STUN_PACING_TIME;
+	if (delay > NOMINATION_TIMEOUT)
+		return NOMINATION_TIMEOUT;
+	return delay < MIN_RESTART_NOMINATION_DELAY ? MIN_RESTART_NOMINATION_DELAY : delay;
+}
+
 static void prepare_relay_channel(juice_agent_t *agent, agent_stun_entry_t *entry) {
 	agent_stun_entry_t *relay = entry->relay_entry;
 	if (!agent->previous.expiry || !relay || !relay->turn)
@@ -1630,6 +1699,7 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 	}
 
 	int pending_count = 0;
+	bool direct_pending = false;
 	bool nominating = false;
 	ice_candidate_pair_t *nominated_pair = NULL;
 	ice_candidate_pair_t *selected_pair = NULL;
@@ -1659,6 +1729,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 				pair->state = ICE_CANDIDATE_PAIR_STATE_FROZEN;
 			} else {
 				++pending_count;
+				if (!pair_uses_relay(pair))
+					direct_pending = true;
 			}
 		}
 	}
@@ -1774,7 +1846,8 @@ int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp) {
 			if (agent->mode == AGENT_MODE_CONTROLLING && !nominating) {
 				if (!agent->nomination_started)
 					agent->nomination_started = now;
-				timestamp_t deadline = agent->nomination_started + NOMINATION_TIMEOUT;
+				timestamp_t deadline = agent->nomination_started +
+				                       agent_nomination_delay(agent, selected_pair, direct_pending);
 				if (pending_count == 0 || now >= deadline) {
 					// Nominate selected
 					JLOG_DEBUG("Requesting pair nomination (controlling)");
@@ -3392,10 +3465,6 @@ void agent_update_ordered_pairs(juice_agent_t *agent) {
 
 		*(prev + 1) = agent->candidate_pairs + i;
 	}
-}
-
-static inline bool pair_is_relayed(const ice_candidate_pair_t *pair) {
-	return pair->local && pair->local->type == ICE_CANDIDATE_TYPE_RELAYED;
 }
 
 static inline bool entry_is_relayed(const agent_stun_entry_t *entry) {

@@ -306,7 +306,8 @@ cleanup:
 }
 
 int test_restart(void) {
-	if (run_previous_responses() || run_credential_limits() || test_restart_turn())
+	if (run_previous_responses() || run_credential_limits() || test_restart_turn() ||
+	    test_restart_nomination())
 		return -1;
 	return run_restart(JUICE_CONCURRENCY_MODE_POLL) || run_restart(JUICE_CONCURRENCY_MODE_THREAD) ||
 	       run_restart(JUICE_CONCURRENCY_MODE_MUX);

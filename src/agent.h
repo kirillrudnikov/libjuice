@@ -55,6 +55,7 @@
 
 // Nomination timeout for the controlling agent to settle for the selected pair
 #define NOMINATION_TIMEOUT 2000
+#define MIN_RESTART_NOMINATION_DELAY 200
 
 // TURN refresh period
 #define TURN_LIFETIME 600000                        // msecs (10 min)
@@ -249,6 +250,8 @@ int agent_conn_fail(juice_agent_t *agent);
 int agent_input(juice_agent_t *agent, char *buf, size_t len, const addr_record_t *src,
                 const addr_record_t *relayed); // relayed may be NULL
 int agent_bookkeeping(juice_agent_t *agent, timestamp_t *next_timestamp);
+timediff_t agent_nomination_delay(juice_agent_t *agent, const ice_candidate_pair_t *pair,
+                                  bool direct_pending);
 void agent_change_state(juice_agent_t *agent, juice_state_t state);
 int agent_verify_stun_binding(juice_agent_t *agent, void *buf, size_t size,
                               const stun_message_t *msg);

@@ -68,6 +68,27 @@ nominated path becomes unavailable, sending resumes only after a new nomination.
 The previous path can still receive in-flight datagrams for up to two seconds
 after switching, bounded by the previous consent deadline. Failure clears it.
 
+After a local network change invalidates a nominated path, the controlling
+agent can request nomination of a verified UDP relay path as soon as both sides
+have finished gathering and no higher-priority direct check is pending. If a
+direct check is pending, the agent waits one minimum STUN RTO plus the elapsed
+check time of the relay pair and one pacing interval, capped at 2000 ms. A late
+direct path can win during this window. Data still waits for nomination.
+
+On an unchanged network the controlling agent can shorten its nomination wait if a new
+relay path has succeeded and the previous remote address is absent from the complete
+new candidate list. Both sides must have finished gathering, and no higher-priority
+direct check may still be pending. Otherwise the normal selection policy applies.
+The wait for competing relay checks is twice the time from the first check to
+selection, plus one pacing interval, bounded between 200 and 2000 ms. This is not
+a bound on the time needed to restore connectivity.
+
+There is one exception to that delay. When the peer replaces its only UDP relay
+and a check succeeds through the same local TURN allocation, the controlling
+agent can immediately request nomination if there is no competing direct path.
+The old selected pair remains the send route until nomination succeeds or consent
+expires. A missing address in the new SDP alone is not consent to switch routes.
+
 A TURN ChannelBind may start in parallel with nomination. Until the binding is
 confirmed, packets with an existing TURN permission and room for STUN framing
 can use Send indications. This does not bypass ICE consent. Pending binds are

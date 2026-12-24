@@ -32,5 +32,6 @@ static inline void pause_ms(void) { usleep(10000); }
 	} while (0)
 
 int test_restart_turn(void);
+int test_restart_nomination(void);
 
 #endif
