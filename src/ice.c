@@ -35,11 +35,15 @@ static bool match_prefix(const char *str, const char *prefix, const char **end) 
 static int parse_sdp_line(const char *line, ice_description_t *description) {
 	const char *arg;
 	if (match_prefix(line, "a=ice-ufrag:", &arg)) {
-		sscanf(arg, "%256s", description->ice_ufrag);
+		if (strlen(arg) >= sizeof(description->ice_ufrag) || !ice_is_valid_string(arg))
+			return ICE_PARSE_ERROR;
+		strcpy(description->ice_ufrag, arg);
 		return 0;
 	}
 	if (match_prefix(line, "a=ice-pwd:", &arg)) {
-		sscanf(arg, "%256s", description->ice_pwd);
+		if (strlen(arg) >= sizeof(description->ice_pwd) || !ice_is_valid_string(arg))
+			return ICE_PARSE_ERROR;
+		strcpy(description->ice_pwd, arg);
 		return 0;
 	}
 	if (match_prefix(line, "a=ice-lite", &arg)) {
@@ -138,8 +142,7 @@ int ice_parse_sdp(const char *sdp, ice_description_t *description) {
 	}
 	ice_sort_candidates(description);
 
-	JLOG_DEBUG("Parsed remote description: ufrag=\"%s\", pwd=\"%s\", candidates=%d",
-	           description->ice_ufrag, description->ice_pwd, description->candidates_count);
+	JLOG_DEBUG("Parsed remote description: candidates=%d", description->candidates_count);
 
 	if (*description->ice_ufrag == '\0')
 		return ICE_PARSE_MISSING_UFRAG;
@@ -162,15 +165,18 @@ int ice_parse_candidate_sdp(const char *line, ice_candidate_t *candidate) {
 	return ICE_PARSE_ERROR;
 }
 
-int ice_create_local_description(ice_description_t *description) {
-	memset(description, 0, sizeof(*description));
+void ice_generate_credentials(ice_description_t *description) {
 	juice_random_str64(description->ice_ufrag, 4 + 1);
 	juice_random_str64(description->ice_pwd, 22 + 1);
+}
+
+int ice_create_local_description(ice_description_t *description) {
+	memset(description, 0, sizeof(*description));
+	ice_generate_credentials(description);
 	description->ice_lite = false;
 	description->candidates_count = 0;
 	description->finished = false;
-	JLOG_DEBUG("Created local description: ufrag=\"%s\", pwd=\"%s\"", description->ice_ufrag,
-	           description->ice_pwd);
+	JLOG_DEBUG("Created local description");
 	return 0;
 }
 
@@ -498,11 +504,9 @@ bool ice_is_valid_string(const char *str) {
 	if (!str)
 		return false;
 
-	for (size_t i = 0; i < strlen(str); ++i)
-		if (!isalpha(str[i]) && !isdigit(str[i]) && str[i] != '+' && str[i] != '/')
-			return false;
-
-	return true;
+	// ICE uses the ASCII alphabet regardless of the process locale.
+	return str[strspn(str, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")] ==
+	       '\0';
 }
 
 void ice_copy_description_parameters(const ice_description_t *source, ice_description_t *dest) {

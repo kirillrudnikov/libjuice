@@ -14,6 +14,7 @@ int test_crc32(void);
 int test_base64(void);
 int test_stun(void);
 int test_remote_description_early_stun(void);
+int test_restart(void);
 int test_connectivity(void);
 int test_thread(void);
 int test_mux(void);
@@ -66,6 +67,12 @@ int main(int argc, char **argv) {
 	printf("\nRunning early STUN / late remote SDP test...\n");
 	if (test_remote_description_early_stun()) {
 		fprintf(stderr, "Early STUN / late remote SDP test failed\n");
+		return -1;
+	}
+
+	printf("\nRunning ICE restart test...\n");
+	if (test_restart()) {
+		fprintf(stderr, "ICE restart test failed\n");
 		return -1;
 	}
 

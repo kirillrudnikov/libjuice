@@ -142,7 +142,7 @@ JUICE_EXPORT int juice_get_selected_addresses(juice_agent_t *agent, char *local,
 
 int juice_set_local_ice_attributes(juice_agent_t *agent, const char *ufrag, const char *pwd)
 {
-	if (!ufrag || !pwd)
+	if (!agent || !ufrag || !pwd)
 		return JUICE_ERR_INVALID;
 
 	return agent_set_local_ice_attributes(agent, ufrag, pwd);

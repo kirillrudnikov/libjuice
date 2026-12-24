@@ -56,9 +56,14 @@ typedef struct ice_candidate {
 	addr_record_t resolved;
 } ice_candidate_t;
 
+// Limit outgoing ice-ufrag values to 32 characters and accept up to 256 on receipt.
+// See https://www.rfc-editor.org/rfc/rfc8839.html#section-5.4
+#define ICE_MAX_LOCAL_UFRAG_LEN 32
+#define ICE_MAX_CREDENTIAL_LEN 256
+
 typedef struct ice_description {
-	char ice_ufrag[256 + 1]; // 4 to 256 characters
-	char ice_pwd[256 + 1];   // 22 to 256 characters
+	char ice_ufrag[ICE_MAX_CREDENTIAL_LEN + 1]; // 4 to 256 characters
+	char ice_pwd[ICE_MAX_CREDENTIAL_LEN + 1];   // 22 to 256 characters
 	bool ice_lite;
 	ice_candidate_t candidates[ICE_MAX_CANDIDATES_COUNT];
 	int candidates_count;
@@ -94,6 +99,7 @@ typedef enum ice_resolve_mode {
 
 int ice_parse_sdp(const char *sdp, ice_description_t *description);
 int ice_parse_candidate_sdp(const char *line, ice_candidate_t *candidate);
+void ice_generate_credentials(ice_description_t *description);
 int ice_create_local_description(ice_description_t *description);
 int ice_create_local_candidate(ice_candidate_type_t type, int component, int index,
                                const addr_record_t *record, ice_candidate_t *candidate,

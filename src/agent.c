@@ -497,12 +497,18 @@ int agent_resolve_servers(juice_agent_t *agent) {
 
 int agent_get_local_description(juice_agent_t *agent, char *buffer, size_t size) {
 	conn_lock(agent);
-	if (ice_generate_sdp(&agent->local, buffer, size) < 0) {
+	int len = ice_generate_sdp(&agent->local, buffer, size);
+	if (len < 0) {
 		JLOG_ERROR("Failed to generate local SDP description");
 		conn_unlock(agent);
 		return -1;
 	}
-	JLOG_VERBOSE("Generated local SDP description: %s", buffer);
+	if ((size_t)len >= size) {
+		JLOG_DEBUG("Local SDP buffer is too small");
+		conn_unlock(agent);
+		return -1;
+	}
+	JLOG_VERBOSE("Generated local SDP description");
 
 	if (agent->mode == AGENT_MODE_UNKNOWN) {
 		JLOG_DEBUG("Assuming controlling mode");
@@ -513,9 +519,17 @@ int agent_get_local_description(juice_agent_t *agent, char *buffer, size_t size)
 	return 0;
 }
 
+static bool credentials_are_valid(const char *ufrag, const char *pwd, size_t max_ufrag_len) {
+	size_t ufrag_len = strlen(ufrag);
+	size_t pwd_len = strlen(pwd);
+	return ufrag_len >= 4 && ufrag_len <= max_ufrag_len && pwd_len >= 22 &&
+	       pwd_len <= ICE_MAX_CREDENTIAL_LEN && ice_is_valid_string(ufrag) &&
+	       ice_is_valid_string(pwd);
+}
+
 int agent_set_remote_description(juice_agent_t *agent, const char *sdp) {
 	conn_lock(agent);
-	JLOG_VERBOSE("Setting remote SDP description: %s", sdp);
+	JLOG_VERBOSE("Setting remote SDP description");
 
 	ice_description_t remote;
 	int ret = ice_parse_sdp(sdp, &remote);
@@ -630,11 +644,8 @@ int agent_set_local_ice_attributes(juice_agent_t *agent, const char *ufrag, cons
 		return JUICE_ERR_FAILED;
 	}
 
-	if (strlen(ufrag) < 4 || strlen(pwd) < 22 || !ice_is_valid_string(ufrag) ||
-	    !ice_is_valid_string(pwd)) {
-		JLOG_ERROR("Invalid ICE attributes");
+	if (!credentials_are_valid(ufrag, pwd, ICE_MAX_LOCAL_UFRAG_LEN))
 		return JUICE_ERR_INVALID;
-	}
 
 	snprintf(agent->local.ice_ufrag, sizeof(agent->local.ice_ufrag), "%s", ufrag);
 	snprintf(agent->local.ice_pwd, sizeof(agent->local.ice_pwd), "%s", pwd);
@@ -1286,15 +1297,14 @@ int agent_verify_stun_binding(juice_agent_t *agent, void *buf, size_t size,
 		strcpy(username, msg->credentials.username);
 		char *separator = strchr(username, ':');
 		if (!separator) {
-			JLOG_WARN("STUN username invalid, username=\"%s\"", username);
+			JLOG_WARN("STUN username invalid");
 			return -1;
 		}
 		*separator = '\0';
 		const char *local_ufrag = username;
 		const char *remote_ufrag = separator + 1;
 		if (strcmp(local_ufrag, agent->local.ice_ufrag) != 0) {
-			JLOG_WARN("STUN local ufrag check failed, expected=\"%s\", actual=\"%s\"",
-			          agent->local.ice_ufrag, local_ufrag);
+			JLOG_WARN("STUN local ufrag check failed");
 			return -1;
 		}
 		// RFC 8445 7.3. STUN Server Procedures:
@@ -1303,8 +1313,7 @@ int agent_verify_stun_binding(juice_agent_t *agent, void *buf, size_t size,
 		// immediately generate a response.
 		if (*agent->remote.ice_ufrag != '\0' &&
 		    strcmp(remote_ufrag, agent->remote.ice_ufrag) != 0) {
-			JLOG_WARN("STUN remote ufrag check failed, expected=\"%s\", actual=\"%s\"",
-			          agent->remote.ice_ufrag, remote_ufrag);
+			JLOG_WARN("STUN remote ufrag check failed");
 			return -1;
 		}
 	}
@@ -1316,7 +1325,7 @@ int agent_verify_stun_binding(juice_agent_t *agent, void *buf, size_t size,
 		return -1;
 	}
 	if (!stun_check_integrity(buf, size, msg, password)) {
-		JLOG_WARN("STUN integrity check failed, password=\"%s\"", password);
+		JLOG_WARN("STUN integrity check failed");
 		return -1;
 	}
 	return 0;
