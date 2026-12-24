@@ -113,10 +113,8 @@ juice_agent_t *agent_create(const juice_config_t *config) {
 		goto error;
 	}
 
-	if (config->turn_servers_count <= 0) {
-		agent->config.turn_servers = NULL;
-		agent->config.turn_servers_count = 0;
-	} else {
+	agent->config.turn_servers_count = 0;
+	if (config->turn_servers_count > 0) {
 		agent->config.turn_servers =
 		    calloc(config->turn_servers_count, sizeof(juice_turn_server_t));
 		if (!agent->config.turn_servers) {
@@ -157,6 +155,27 @@ error:
 	return NULL;
 }
 
+static void destroy_turn_state(agent_stun_entry_t *entry) {
+	if (entry->turn) {
+		turn_destroy_map(&entry->turn->map);
+		free(entry->turn);
+		entry->turn = NULL;
+	}
+}
+
+static agent_turn_state_t *create_turn_state(const char *username, const char *password) {
+	agent_turn_state_t *turn = calloc(1, sizeof(*turn));
+	if (!turn)
+		return NULL;
+	if (turn_init_map(&turn->map, AGENT_TURN_MAP_SIZE) < 0) {
+		free(turn);
+		return NULL;
+	}
+	snprintf(turn->credentials.username, STUN_MAX_USERNAME_LEN, "%s", username);
+	turn->password = password;
+	return turn;
+}
+
 void agent_destroy(juice_agent_t *agent) {
 	JLOG_DEBUG("Destroying agent");
 
@@ -170,13 +189,8 @@ void agent_destroy(juice_agent_t *agent) {
 	}
 
 	// Free credentials in entries
-	for (int i = 0; i < agent->entries_count; ++i) {
-		agent_stun_entry_t *entry = agent->entries + i;
-		if (entry->turn) {
-			turn_destroy_map(&entry->turn->map);
-			free(entry->turn);
-		}
-	}
+	for (int i = 0; i < agent->entries_count; ++i)
+		destroy_turn_state(&agent->entries[i]);
 
 	// Free strings in config
 	free((void *)agent->config.stun_server_host);
@@ -216,6 +230,27 @@ static thread_return_t THREAD_CALL resolver_thread_entry(void *arg) {
 	return (thread_return_t)0;
 }
 
+static void add_host_candidates(ice_description_t *description, addr_record_t *records,
+                                int records_count) {
+	JLOG_VERBOSE("Adding %d local host candidates", records_count);
+	for (int i = 0; i < records_count; ++i) {
+		ice_candidate_t candidate;
+		if (ice_create_local_candidate(ICE_CANDIDATE_TYPE_HOST, 1, description->candidates_count,
+		                               records + i, &candidate, ICE_CANDIDATE_TRANSPORT_UDP)) {
+			JLOG_ERROR("Failed to create host candidate");
+			continue;
+		}
+		if (description->candidates_count >= MAX_HOST_CANDIDATES_COUNT) {
+			JLOG_WARN("Local description already has the maximum number of host candidates");
+			break;
+		}
+		if (ice_add_candidate(&candidate, description)) {
+			JLOG_ERROR("Failed to add candidate to local description");
+			continue;
+		}
+	}
+}
+
 int agent_gather_candidates(juice_agent_t *agent) {
 	JLOG_VERBOSE("Gathering candidates");
 	if (agent->conn_impl) {
@@ -253,23 +288,7 @@ int agent_gather_candidates(juice_agent_t *agent) {
 
 	conn_lock(agent);
 
-	JLOG_VERBOSE("Adding %d local host candidates", records_count);
-	for (int i = 0; i < records_count; ++i) {
-		ice_candidate_t candidate;
-		if (ice_create_local_candidate(ICE_CANDIDATE_TYPE_HOST, 1, agent->local.candidates_count,
-		                               records + i, &candidate, ICE_CANDIDATE_TRANSPORT_UDP)) {
-			JLOG_ERROR("Failed to create host candidate");
-			continue;
-		}
-		if (agent->local.candidates_count >= MAX_HOST_CANDIDATES_COUNT) {
-			JLOG_WARN("Local description already has the maximum number of host candidates");
-			break;
-		}
-		if (ice_add_candidate(&candidate, &agent->local)) {
-			JLOG_ERROR("Failed to add candidate to local description");
-			continue;
-		}
-	}
+	add_host_candidates(&agent->local, records, records_count);
 
 	if (agent->ice_tcp_mode == JUICE_ICE_TCP_MODE_ACTIVE) {
 		if (records_count > 0) {
@@ -418,18 +437,9 @@ int agent_resolve_servers(juice_agent_t *agent) {
 					entry->pair = NULL;
 					entry->record = *record;
 					entry->turn_redirections = 0;
-					entry->turn = calloc(1, sizeof(agent_turn_state_t));
-					if (!entry->turn) {
-						JLOG_ERROR("Memory allocation for TURN state failed");
+					entry->turn = create_turn_state(turn_server->username, turn_server->password);
+					if (!entry->turn)
 						break;
-					}
-					if (turn_init_map(&entry->turn->map, AGENT_TURN_MAP_SIZE) < 0) {
-						free(entry->turn);
-						break;
-					}
-					snprintf(entry->turn->credentials.username, STUN_MAX_USERNAME_LEN, "%s",
-					         turn_server->username);
-					entry->turn->password = turn_server->password;
 					juice_random(entry->transaction_id, STUN_TRANSACTION_ID_SIZE);
 					entry->transaction_id_expired = false;
 					++agent->entries_count;
