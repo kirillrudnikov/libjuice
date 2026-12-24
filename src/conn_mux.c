@@ -372,6 +372,8 @@ static juice_agent_t *lookup_agent(conn_registry_t *registry, char *buf, size_t 
 		for (int i = 0; i < registry->agents_size; ++i) {
 			agent = registry->agents[i];
 			if (is_ready(agent)) {
+				if (agent->pending_local && !strcmp(local_ufrag, agent->pending_local->ice_ufrag))
+					return agent; // do not replace the current mapping before the answer
 				if (strcmp(local_ufrag, agent->local.ice_ufrag) == 0) {
 					JLOG_DEBUG("Found agent from ICE ufrag");
 					insert_map_entry(registry_impl, src, agent);

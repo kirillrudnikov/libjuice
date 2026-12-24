@@ -177,6 +177,24 @@ static bool renew_previous(juice_agent_t *a) {
 }
 #endif
 
+// Wait for an authenticated success on the new checklist before forwarding
+// the SDP answer. The active application route must still be the old one.
+static bool early_success(juice_agent_t *answerer) {
+	for (int i = 0; i < 200; ++i) {
+		conn_lock(answerer);
+		bool valid = answerer->selected_pair &&
+		             answerer->selected_pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED &&
+		             !answerer->selected_pair->nominated &&
+		             !atomic_load(&answerer->selected_entry) &&
+		             answerer->previous.expiry > current_timestamp();
+		conn_unlock(answerer);
+		if (valid)
+			return true;
+		pause_ms();
+	}
+	return false;
+}
+
 static int run_restart(juice_concurrency_mode_t mode) {
 	int result = -1;
 	endpoint_t a = {0}, b = {0}, replacement = {0};
@@ -229,12 +247,20 @@ static int run_restart(juice_concurrency_mode_t mode) {
 		CHECK(!ice_parse_sdp(offer->sdp, &after));
 		CHECK(!strcmp(after.ice_ufrag, ufrag) && !strcmp(after.ice_pwd, pwd));
 		CHECK(!juice_set_remote_description(answer->agent, offer->sdp));
+		if (i == 0) {
+			CHECK(early_success(answer->agent));
+			CHECK(juice_get_state(answer->agent) == JUICE_STATE_CONNECTED);
+		}
 		CHECK(exchange(&a, &b, 129 + 2 * i));
 		CHECK(!juice_get_local_description(answer->agent, answer->sdp, sizeof(answer->sdp)));
 		CHECK(!ice_parse_sdp(answer->sdp, &after));
 		CHECK(strcmp(before.ice_ufrag, after.ice_ufrag) && strcmp(before.ice_pwd, after.ice_pwd));
 		CHECK(!juice_set_remote_description(offer->agent, answer->sdp));
 		CHECK(completed(&a, &b));
+		conn_lock(offer->agent);
+		bool drained = !offer->agent->early_checks && !offer->agent->early_checks_count;
+		conn_unlock(offer->agent);
+		CHECK(drained);
 		CHECK(exchange(&a, &b, 130 + 2 * i));
 		CHECK(!juice_set_remote_description(answer->agent, offer->sdp));
 		CHECK(juice_get_state(answer->agent) == JUICE_STATE_COMPLETED);

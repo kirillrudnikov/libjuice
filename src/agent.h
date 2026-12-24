@@ -158,6 +158,16 @@ typedef struct agent_previous_route {
 	timestamp_t receive_until; // bounded overlap when the peer switches later
 } agent_previous_route_t;
 
+// Reply to early Binding requests now and resume processing after the SDP answer.
+// See https://www.rfc-editor.org/rfc/rfc8445.html#section-7.3
+typedef struct agent_early_check {
+	addr_record_t src;
+	addr_record_t relayed;
+	char remote_ufrag[ICE_MAX_CREDENTIAL_LEN + 1];
+	uint32_t priority;
+	bool use_candidate;
+} agent_early_check_t;
+
 struct juice_agent {
 	juice_config_t config;
 	juice_state_t state;
@@ -167,6 +177,8 @@ struct juice_agent {
 	ice_description_t local;
 	ice_description_t remote;
 	ice_description_t *pending_local;
+	agent_early_check_t *early_checks;
+	int early_checks_count;
 	uint64_t pending_tiebreaker;
 	agent_mode_t pending_mode;
 	agent_previous_route_t previous;

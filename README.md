@@ -47,7 +47,9 @@ both active local credentials cancels it. Serialize offer/answer exchanges outsi
 The pending offer uses the existing UDP socket and gathered candidates.
 
 Use a fresh random username fragment (4 to 32 ICE characters) and password (22 to
-256 ICE characters). Incoming fragments may be up to 256 characters.
+256 ICE characters). Incoming fragments may be up to 256 characters. The agent
+answers authenticated Binding requests for the pending offer before the SDP answer
+arrives and queues the corresponding checks separately from the active session.
 
 On an unchanged network, a previous nominated path can carry traffic while its
 consent is valid. With consent freshness enabled, the agent continues checking that

@@ -208,6 +208,7 @@ void agent_destroy(juice_agent_t *agent) {
 		free((void *)turn_server->password);
 	}
 	free(agent->pending_local);
+	free(agent->early_checks);
 	free(agent->config.turn_servers);
 	free((void *)agent->config.bind_address);
 	mutex_destroy(&agent->route_mutex);
@@ -650,6 +651,32 @@ static void commit_restart(juice_agent_t *agent) {
 	agent->ice_tiebreaker = agent->pending_tiebreaker;
 }
 
+static void clear_early_checks(juice_agent_t *agent) {
+	free(agent->early_checks);
+	agent->early_checks = NULL;
+	agent->early_checks_count = 0;
+}
+
+static void apply_early_checks(juice_agent_t *agent) {
+	for (int i = 0; i < agent->early_checks_count; ++i) {
+		const agent_early_check_t *check = &agent->early_checks[i];
+		if (strcmp(check->remote_ufrag, agent->remote.ice_ufrag))
+			continue;
+		if (agent_add_remote_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE,
+		                                         check->priority, &check->src))
+			continue;
+		agent_stun_entry_t *entry = agent_find_entry_from_record(
+		    agent, &check->src, check->relayed.len ? &check->relayed : NULL);
+		if (!entry || !entry->pair)
+			continue;
+		if (check->use_candidate && agent->mode == AGENT_MODE_CONTROLLED)
+			entry->pair->nomination_requested = true;
+		entry->pair->state = ICE_CANDIDATE_PAIR_STATE_PENDING;
+		agent_arm_transmission(agent, entry, 0);
+	}
+	clear_early_checks(agent);
+}
+
 int agent_set_remote_description(juice_agent_t *agent, const char *sdp) {
 	conn_lock(agent);
 	JLOG_VERBOSE("Setting remote SDP description");
@@ -727,6 +754,7 @@ int agent_set_remote_description(juice_agent_t *agent, const char *sdp) {
 	}
 
 	if (restart) {
+		apply_early_checks(agent);
 		agent_change_state(agent, agent->previous.expiry > current_timestamp()
 		                              ? JUICE_STATE_CONNECTED
 		                              : JUICE_STATE_CONNECTING);
@@ -790,6 +818,7 @@ int agent_set_local_ice_attributes(juice_agent_t *agent, const char *ufrag, cons
 		// Restoring the active credentials cancels an uncommitted local offer.
 		free(agent->pending_local);
 		agent->pending_local = NULL;
+		clear_early_checks(agent);
 	} else if (!strcmp(ufrag, agent->local.ice_ufrag) || !strcmp(pwd, agent->local.ice_pwd)) {
 		ret = JUICE_ERR_INVALID;
 	} else if (agent->pending_local) {
@@ -1673,10 +1702,105 @@ int agent_verify_credentials(juice_agent_t *agent, const agent_stun_entry_t *ent
 	return 0;
 }
 
+static int store_early_check(juice_agent_t *agent, const stun_message_t *msg,
+                             const addr_record_t *src, const addr_record_t *relayed,
+                             const char *remote_ufrag) {
+	if (!agent->early_checks)
+		agent->early_checks = calloc(MAX_CANDIDATE_PAIRS_COUNT, sizeof(agent_early_check_t));
+	if (!agent->early_checks)
+		return -1;
+	int i = 0;
+	for (; i < agent->early_checks_count; ++i) {
+		agent_early_check_t *c = &agent->early_checks[i];
+		if (!strcmp(c->remote_ufrag, remote_ufrag) && addr_record_is_equal(&c->src, src, true) &&
+		    (relayed ? addr_record_is_equal(&c->relayed, relayed, true) : !c->relayed.len))
+			break;
+	}
+	if (i == MAX_CANDIDATE_PAIRS_COUNT)
+		return -1;
+	if (i == agent->early_checks_count)
+		++agent->early_checks_count;
+	agent_early_check_t *check = &agent->early_checks[i];
+	check->src = *src;
+	if (relayed)
+		check->relayed = *relayed;
+	strcpy(check->remote_ufrag, remote_ufrag);
+	check->priority = msg->priority;
+	check->use_candidate |= msg->use_candidate;
+	return 0;
+}
+
+// The local password is sufficient to respond. Defer pair creation and the
+// triggered check until the answer supplies the matching remote credentials.
+static int handle_early_check(juice_agent_t *agent, void *buf, size_t size,
+                              const stun_message_t *msg, const addr_record_t *src,
+                              const addr_record_t *relayed, const char *remote_ufrag) {
+	const char *pwd = agent->pending_local->ice_pwd;
+	size_t ufrag_len = strlen(remote_ufrag);
+	if (ufrag_len < 4 || ufrag_len > ICE_MAX_CREDENTIAL_LEN || !ice_is_valid_string(remote_ufrag) ||
+	    !stun_check_integrity(buf, size, msg, pwd))
+		return -1;
+
+	agent_stun_entry_t *relay = NULL;
+	if (relayed) {
+		for (int i = 0; i < agent->entries_count; ++i) {
+			agent_stun_entry_t *entry = &agent->entries[i];
+			if (entry->type == AGENT_STUN_ENTRY_TYPE_RELAY &&
+			    addr_record_is_equal(&entry->relayed, relayed, true)) {
+				relay = entry;
+				break;
+			}
+		}
+		if (!relay)
+			return -1;
+	}
+
+	unsigned int error = 0;
+	if (!msg->priority || msg->has_ice_controlling == msg->has_ice_controlled ||
+	    (msg->use_candidate && !msg->has_ice_controlling)) {
+		error = 400;
+	} else if (agent->pending_mode == AGENT_MODE_CONTROLLING && msg->has_ice_controlling) {
+		if (agent->pending_tiebreaker >= msg->ice_controlling)
+			error = 487;
+		else
+			agent->pending_mode = AGENT_MODE_CONTROLLED;
+	} else if (agent->pending_mode == AGENT_MODE_CONTROLLED && msg->has_ice_controlled) {
+		if (agent->pending_tiebreaker < msg->ice_controlled)
+			error = 487;
+		else
+			agent->pending_mode = AGENT_MODE_CONTROLLING;
+	}
+
+	if (!error && store_early_check(agent, msg, src, relayed, remote_ufrag))
+		return -1;
+
+	stun_message_t response = {0};
+	response.msg_method = STUN_METHOD_BINDING;
+	response.msg_class = error ? STUN_CLASS_RESP_ERROR : STUN_CLASS_RESP_SUCCESS;
+	response.error_code = error;
+	if (!error)
+		response.mapped = *src;
+	memcpy(response.transaction_id, msg->transaction_id, sizeof(response.transaction_id));
+	char buffer[BUFFER_SIZE];
+	int len = stun_write(buffer, sizeof(buffer), &response, pwd);
+	if (len < 1)
+		return -1;
+	int ret = relay ? agent_relay_send(agent, relay, src, buffer, (size_t)len, 0)
+	                : agent_direct_send(agent, src, buffer, (size_t)len, 0);
+	return ret < 0 ? -1 : 0;
+}
+
 int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_message_t *msg,
                         const addr_record_t *src, const addr_record_t *relayed) {
 	if (msg->msg_method == STUN_METHOD_BINDING && msg->has_integrity) {
 		JLOG_VERBOSE("STUN message is from the remote peer");
+		if (agent->pending_local && msg->msg_class == STUN_CLASS_REQUEST) {
+			const char *ufrag = agent->pending_local->ice_ufrag;
+			const char *username = msg->credentials.username;
+			size_t len = strlen(ufrag);
+			if (!strncmp(username, ufrag, len) && username[len] == ':')
+				return handle_early_check(agent, buf, size, msg, src, relayed, username + len + 1);
+		}
 		if (agent->previous.expiry && handle_previous_binding(agent, buf, size, msg, src, relayed))
 			return 0;
 		// Verify the message now
